@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html>
+<body>
+    <h1>Audio Recorder Test</h1>
+    
+    <!-- Only two buttons to control the action -->
+    <button id="startBtn">Start Recording</button>
+    <button id="stopBtn" disabled>Stop Recording</button>
+
+    <br><br>
+    <!-- A simple status box to show us what is happening -->
+    <div id="status" style="font-family: monospace; font-size: 16px; color: blue;">
+        Status: Ready. Click Start to begin.
+    </div>
+     <br><br> <br><br> <br><br>
+     <textarea id="txt" rows="10" cols="20" placeholder="Your live trascription will be here..."></textarea>
+     <audio id="ttsPlayer" autoplay></audio>
+
+<h1>Audio Recorder Test</h1>
+
+    <script>
+        let mediaRecorder; // This holds the browser's recording tool
+        let audioChunks = []; // This will hold our raw voice data
+
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const statusDiv = document.getElementById('status');
+        const trascription_area = document.getElementById("txt");
+        const ws = new WebSocket('ws://127.0.0.1:8000/ws');
+
+        // 1. WHAT HAPPENS WHEN YOU CLICK START
+        startBtn.onclick = async () => {
+            try {
+                // Ask for microphone acces
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                
+                // Set up the recorder tool with the microphone stream
+                mediaRecorder = new MediaRecorder(stream);
+                audioChunks = []; // Clear any old recording data
+
+                // When audio data becomes available, save it in our list
+                mediaRecorder.ondataavailable = (event) => {
+                    audioChunks.push(event.data);
+                };
+
+                // Start recording!
+                mediaRecorder.start();
+                
+                // Update UI buttons and status text
+                statusDiv.innerText = "Status: 🔴 Recording... Speak into your mic.";
+                statusDiv.style.color = "red";
+                startBtn.disabled = true;
+                stopBtn.disabled = false;
+
+            } catch (err) {
+                statusDiv.innerText = "Error accessing mic: " + err;
+                statusDiv.style.color = "black";
+            }
+        };
+
+        // 2. WHAT HAPPENS WHEN YOU CLICK STOP
+        stopBtn.onclick = () => {
+            // Tell the recorder tool to stop catching audio
+            mediaRecorder.stop();
+
+            // Turn off the actual microphone hardware light
+            mediaRecorder.stream.getTracks().forEach(track => track.stop());
+
+            // When it fully stops, look at the final data size
+            mediaRecorder.onstop = () => {
+                // Combine all raw audio data pieces into one single file blob
+                const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                
+                // Update UI status text with the raw file size in bytes
+                statusDiv.innerText = `Status: ⏹️ Stopped. Created an audio chunk of ${audioBlob.size} bytes!`;
+                ws.send(audioBlob);
+
+
+                statusDiv.style.color = "green";
+                
+                startBtn.disabled = false;
+                stopBtn.disabled = true;
+            };
+        };
+
+        // Crucial: Tell the browser websocket client to treat incoming binary packets as array buffers
+        const ttsPlayer = document.getElementById('ttsPlayer');
+
+    ws.binaryType = "arraybuffer";
+
+    ws.onmessage = async (event) => {
+        if (event.data instanceof ArrayBuffer) {
+            console.log("Received TTS audio file from backend, size:", event.data.byteLength);
+            
+            // 3. Create the Blob from incoming array buffer
+            const audioBlob = new Blob([event.data], { type: 'audio/wav' });
+            const audioUrl = URL.createObjectURL(audioBlob);
+            
+            // 4. Feed it directly to the HTML audio player and trigger play
+            ttsPlayer.src = audioUrl;
+            ttsPlayer.play().catch(err => {
+                console.warn("Autoplay block kicked in. Let's force it:", err);
+                // Fallback: trigger it directly via an Audio instance if DOM fails
+                new Audio(audioUrl).play();
+            });
+            
+        } else {
+            trascription_area.value += event.data + "\n";
+        }
+    };
+    </script>
+</body>
+</html>
