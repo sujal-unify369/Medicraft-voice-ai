@@ -111,52 +111,6 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.send_text(json.dumps({"type": "error", "text": "Transcription failed"}))
                 continue
 
-            if not transcript:
-                logger.info("Empty transcript, skipping LLM/TTS")
-                continue
-
-            # --- Step 2: LLM reply ---
-            ai_text_reply = None
-            try:
-                ttt_response = await asyncio.to_thread(
-                    groq_client.chat.completions.create,
-                    model="llama-3.1-8b-instant",
-                    temperature=0.4,
-                    max_tokens=300,
-                    messages=[
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": transcript},
-                    ],
-                )
-                ai_text_reply = ttt_response.choices[0].message.content
-                logger.info("LLM reply: %s", ai_text_reply)
-                await websocket.send_text(json.dumps({"type": "response", "text": ai_text_reply}))
-            except Exception as e:
-                logger.error("[LLM error] %s", e)
-                traceback.print_exc()
-                await websocket.send_text(json.dumps({"type": "error", "text": "AI text generation failed"}))
-                continue
-
-            if not ai_text_reply:
-                logger.warning("AI did not generate a response; skipping TTS")
-                continue
-
-            # --- Step 3: Text-to-speech via OpenRouter ---
-            try:
-                tts = await asyncio.to_thread(
-                    client.audio.speech.create,
-                    model="hexgrad/kokoro-82m",
-                    input=ai_text_reply,
-                    voice="af_alloy",
-                    response_format="mp3",
-                )
-                tts_audio_bytes = tts.read()
-                await websocket.send_bytes(tts_audio_bytes)
-            except Exception as e:
-                logger.error("[TTS error] %s", e)
-                traceback.print_exc()
-                await websocket.send_text(json.dumps({"type": "error", "text": "Audio generation failed"}))
-                continue
 
     except WebSocketDisconnect:
         logger.info("Client disconnected.")

@@ -52,6 +52,9 @@
     let myvad; // Holds our VAD instance
     let isRunning = false;
 
+    // Single reusable Audio element for TTS playback
+    const ttsAudio = new Audio();
+
     // --- START SYSTEM ---
     startBtn.addEventListener('click', async () => {
       statusText.innerText = "Status: Connecting WebSocket...";
@@ -60,6 +63,9 @@
       isRunning = true;
       
       socket = new WebSocket('ws://127.0.0.1:8000/ws');
+
+      // Binary frames (audio bytes) arrive as ArrayBuffer, not Blob, by default
+      socket.binaryType = 'arraybuffer';
 
       socket.onopen = async () => {
         statusText.innerText = "Status: Connected. Loading VAD Model & Accessing Mic...";
@@ -102,21 +108,53 @@
       };
 
       socket.onmessage = (event) => {
+        // --- Binary message: this is the TTS audio (mp3 bytes) ---
+        if (event.data instanceof ArrayBuffer) {
+          try {
+            const audioBlob = new Blob([event.data], { type: 'audio/mpeg' });
+            const audioUrl = URL.createObjectURL(audioBlob);
+
+            // Release the previous object URL to avoid leaking memory
+            if (ttsAudio.dataset.prevUrl) {
+              URL.revokeObjectURL(ttsAudio.dataset.prevUrl);
+            }
+            ttsAudio.dataset.prevUrl = audioUrl;
+
+            ttsAudio.src = audioUrl;
+            ttsAudio.play().catch((err) => {
+              // Most likely cause: browser autoplay policy blocking playback
+              // because it wasn't triggered by a fresh user gesture.
+              console.error("Audio playback blocked/failed:", err);
+              statusText.innerText = "Status: Audio blocked by browser (click page and retry).";
+            });
+          } catch (e) {
+            console.error("Error handling audio message:", e);
+          }
+          return;
+        }
+
+        // --- Text message: JSON control/status messages ---
         try {
           const res = JSON.parse(event.data);
           
           // 1. Handle user's transcribed speech
           if (res.type === 'transcription' && res.text) {
-            transcriptBox.value += res.text + " ";
+            transcriptBox.value += "User Message : " + res.text + "\n";
             transcriptBox.scrollTop = transcriptBox.scrollHeight; 
           }
           
           // 2. Handle incoming AI Response
           // Note: Adjust the 'type' or property name (e.g., 'ai_response' or 'response') 
           // to match whatever JSON schema your specific backend returns!
-          if (res.type === 'ai_response' && res.text) {
-            aiResponseBox.value += res.text; // Use '+= res.text' for streaming tokens, or '=' to replace
+          if (res.type === 'response' && res.text) {
+            aiResponseBox.value += "AI Response : " + res.text + "\n"; // Use '+= res.text' for streaming tokens, or '=' to replace
             aiResponseBox.scrollTop = aiResponseBox.scrollHeight;
+          }
+
+          // 3. Handle backend errors (e.g. TTS failure)
+          if (res.type === 'error' && res.text) {
+            console.error("Backend error:", res.text);
+            statusText.innerText = "Status: ⚠️ " + res.text;
           }
         } catch (e) {
           console.error("Error parsing socket message:", e);
