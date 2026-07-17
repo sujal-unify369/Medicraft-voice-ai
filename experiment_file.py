@@ -134,18 +134,27 @@ async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int,
         
         # ----History control and cache..
         history.append({"role": "user", "content": transcript})
-        
-        try:
-            if len(history) >= (2 * chat_threshold):
-                print("well inside summary")
-                summary_text = await generate_summary(history[:2 * chat_threshold])
+
+        # if a background summary finished since last turn, consume it now
+        if cache.get("summary_task") is not None and cache["summary_task"].done():
+            try:
+                summary_text = cache["summary_task"].result()
                 cache["summary"] = summary_text
-                del history[:2 * chat_threshold]
-                history.insert(0, {"role": "system", "content": summary_text}) 
-        except Exception:
-            logger.exception("Summary generation failed; continuing without trimming")
-            # persist to DB here
-        print("here is hirtory ->",history)
+                del history[:cache["summary_span"]]
+                history.insert(0, {"role": "system", "content": summary_text})
+                history.insert(1,{"role": "user", "content": transcript})
+                # persist to DB here
+            except Exception:
+                logger.exception("Background summary generation failed; discarding")
+            finally:
+                cache["summary_task"] = None
+
+        # if history is long and no summary is currently in flight, kick one off in background
+        if len(history) >= (2 * chat_threshold) and cache.get("summary_task") is None:
+            cache["summary_span"] = 2 * chat_threshold
+            print("well inside the summary")
+            cache["summary_task"] = asyncio.create_task(generate_summary(history[:2 * chat_threshold]))
+        print("here is the history -> ",history)
         completion = await asyncio.to_thread(
             client.chat.completions.create,
             model=TTT_MODEL,
