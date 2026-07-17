@@ -50,10 +50,29 @@
     
     let socket;
     let myvad; // Holds our VAD instance
+    let micStream; // Holds the raw MediaStream we acquired ourselves
     let isRunning = false;
 
     // Single reusable Audio element for TTS playback
     const ttsAudio = new Audio();
+
+    // --- Barge-in state machine ---
+    let aiIsSpeaking = false;       // true while ttsAudio is actively playing a response
+    let currentTurnId = 0;          // increments once per new user utterance
+    let expectedAudioTurnId = null; // which turn's audio we're allowed to play (see backend note below)
+
+    // Require speech to persist for a bit before treating it as a genuine
+    // barge-in. This filters out the AI's own TTS leaking back through the
+    // mic (which VAD often picks up as a very brief "speech" blip) from a
+    // real human interruption.
+    const BARGE_IN_MIN_DURATION_MS = 350;
+    let bargeInTimer = null;
+    let speechStartedDuringAiSpeech = false;
+    let bargeInConfirmed = false;
+
+    ttsAudio.addEventListener('ended', () => {
+      aiIsSpeaking = false;
+    });
 
     // --- START SYSTEM ---
     startBtn.addEventListener('click', async () => {
@@ -71,23 +90,87 @@
         statusText.innerText = "Status: Connected. Loading VAD Model & Accessing Mic...";
         
         try {
-          // Initialize the voice activity detector
+          // Explicitly request the mic ourselves with echo cancellation
+          // guaranteed applied by the browser, rather than relying on the
+          // VAD library to correctly forward "additionalAudioConstraints"
+          // internally (older versions may not wire this through).
+          micStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true
+            }
+          });
+
+          // Initialize the voice activity detector using our own stream
           myvad = await vad.MicVAD.new({
+            stream: micStream,
+
             onSpeechStart: () => {
-              statusText.innerText = "Status: 🗣️ Speaking...";
+              // Remember whether the AI was mid-response when this speech
+              // segment started — we need this in onSpeechEnd to know
+              // whether to discard it as a probable echo blip.
+              speechStartedDuringAiSpeech = aiIsSpeaking;
+
+              if (aiIsSpeaking) {
+                bargeInConfirmed = false;
+                statusText.innerText = "Status: 🎤 Possible interruption...";
+
+                clearTimeout(bargeInTimer);
+                bargeInTimer = setTimeout(() => {
+                  // Speech has persisted past the threshold while the AI is
+                  // still speaking — treat this as a real barge-in now.
+                  if (aiIsSpeaking) {
+                    bargeInConfirmed = true;
+                    ttsAudio.pause();
+                    ttsAudio.currentTime = 0;
+                    aiIsSpeaking = false;
+                    expectedAudioTurnId = null;
+
+                    if (socket.readyState === WebSocket.OPEN) {
+                      socket.send(JSON.stringify({ type: "interrupt", turn_id: currentTurnId }));
+                    }
+                    statusText.innerText = "Status: 🎤 Interrupting AI...";
+                  }
+                }, BARGE_IN_MIN_DURATION_MS);
+              } else {
+                statusText.innerText = "Status: 🗣️ Speaking...";
+              }
             },
             onSpeechEnd: (audio) => {
+              clearTimeout(bargeInTimer);
+
+              // If this speech segment started while the AI was talking but
+              // never lasted long enough to be confirmed as a real
+              // interruption, it was almost certainly the AI's own TTS
+              // leaking into the mic. Discard it — don't send it to the
+              // backend as a new user turn.
+              if (speechStartedDuringAiSpeech && !bargeInConfirmed) {
+                console.warn("Discarding short VAD segment (likely TTS echo).");
+                speechStartedDuringAiSpeech = false;
+                statusText.innerText = aiIsSpeaking ? "Status: 🔊 AI Speaking..." : "Status: 🤫 Listening...";
+                return;
+              }
+              speechStartedDuringAiSpeech = false;
+
               statusText.innerText = "Status: Processing Speech...";
 
               // Only send if the WebSocket is alive and we are running
               if (socket.readyState === WebSocket.OPEN && isRunning) {
+                // This is a new turn (whether it's a fresh question or a
+                // confirmed barge-in follow-up) — assign it a fresh id.
+                currentTurnId += 1;
+                expectedAudioTurnId = currentTurnId;
+
                 // Convert raw Float32Array speech to a WAV buffer
                 const wavBuffer = packageWav(audio, 16000);
                 
                 // Send raw audio file first
                 socket.send(wavBuffer); 
-                // Notify the backend to transcribe and run the AI model
-                socket.send(JSON.stringify({ type: "stop_and_process" }));
+                // Notify the backend to transcribe and run the AI model,
+                // tagged with the turn id so the backend can cancel/ignore
+                // stale work if a later interrupt arrives.
+                socket.send(JSON.stringify({ type: "stop_and_process", turn_id: currentTurnId }));
               }
               
               if (isRunning) {
@@ -110,6 +193,17 @@
       socket.onmessage = (event) => {
         // --- Binary message: this is the TTS audio (mp3 bytes) ---
         if (event.data instanceof ArrayBuffer) {
+          // If we've been interrupted since this audio was requested (or the
+          // backend doesn't tag turns at all), we still play it — but if the
+          // backend sends an "audio_meta" message beforehand (see note),
+          // expectedAudioTurnId lets us drop stale/late audio instead.
+          if (expectedAudioTurnId === null) {
+            // No active turn expects audio right now (e.g. we just
+            // interrupted) — drop this stale chunk.
+            console.warn("Dropping stale audio chunk (no active turn).");
+            return;
+          }
+
           try {
             const audioBlob = new Blob([event.data], { type: 'audio/mpeg' });
             const audioUrl = URL.createObjectURL(audioBlob);
@@ -121,10 +215,13 @@
             ttsAudio.dataset.prevUrl = audioUrl;
 
             ttsAudio.src = audioUrl;
+            aiIsSpeaking = true;
+            statusText.innerText = "Status: 🔊 AI Speaking...";
             ttsAudio.play().catch((err) => {
               // Most likely cause: browser autoplay policy blocking playback
               // because it wasn't triggered by a fresh user gesture.
               console.error("Audio playback blocked/failed:", err);
+              aiIsSpeaking = false;
               statusText.innerText = "Status: Audio blocked by browser (click page and retry).";
             });
           } catch (e) {
@@ -155,6 +252,26 @@
           if (res.type === 'error' && res.text) {
             console.error("Backend error:", res.text);
             statusText.innerText = "Status: ⚠️ " + res.text;
+          }
+
+          // 4. Optional: backend can send this right before streaming audio
+          // bytes for a given turn, so the client knows which turn the
+          // upcoming binary frame belongs to. If the turn was since
+          // interrupted, we drop the audio instead of playing it.
+          if (res.type === 'audio_meta' && typeof res.turn_id !== 'undefined') {
+            expectedAudioTurnId = (res.turn_id === currentTurnId) ? res.turn_id : null;
+          }
+
+          // 5. Backend acknowledging our interrupt (optional but recommended).
+          // Guard against a stale ack for an OLD turn arriving after we've
+          // already moved on to a new turn — only act on it if it matches
+          // the turn we're currently waiting on.
+          if (res.type === 'interrupted') {
+            if (res.turn_id === expectedAudioTurnId || res.turn_id === currentTurnId) {
+              aiIsSpeaking = false;
+            }
+            // Do NOT blindly null out expectedAudioTurnId here — a late ack
+            // for a superseded turn must not cancel a newer turn's audio.
           }
         } catch (e) {
           console.error("Error parsing socket message:", e);
@@ -187,6 +304,13 @@
       if (myvad) {
         myvad.pause();
         myvad = null;
+      }
+
+      // Since we acquired the mic stream ourselves (not through the VAD
+      // library), we're responsible for stopping its tracks too.
+      if (micStream) {
+        micStream.getTracks().forEach((track) => track.stop());
+        micStream = null;
       }
 
       // Explicitly tear down the WebSocket connection
