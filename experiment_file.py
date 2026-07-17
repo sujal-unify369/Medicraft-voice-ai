@@ -11,9 +11,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.websockets import WebSocketState
 from openai import OpenAI
 from groq import Groq
-from apps.prompts.prompt import SYSTEM_PROMPT
+from apps.prompts import SYSTEM_PROMPT,SUMMARY_PROMPT
 
-load_dotenv()
+load_dotenv() 
+
+#CHAT THRESHHOLD 
+chat_threshold = int(os.getenv('CHAT_THRESHOLD'))
 
 # -- logging basic config 
 logging.basicConfig(level=logging.INFO)
@@ -26,10 +29,11 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 # .env if you want to require clients to pass ?token=... to connect.
 WS_AUTH_TOKEN = os.getenv("WS_AUTH_TOKEN")
 
-# NOTE: adjust this to whatever chat model you were already using via
-# OpenRouter. Left as an env var with a placeholder default since it
-# wasn't in the code you shared.
-OPENROUTER_CHAT_MODEL = os.getenv("OPENROUTER_CHAT_MODEL", "openai/gpt-4o-mini")
+# ALL MODELS
+STT_MODEL = os.getenv("STT_MODEL")
+TTT_MODEL = os.getenv("TTT_MODEL")  
+TTS_MODEL = os.getenv("TTS_MODEL")
+SUMMARY_MODEL = os.getenv("SUMMARY_MODEL") 
 
 if not OPENROUTER_API_KEY:
     raise RuntimeError("OPENROUTER_API_KEY is not set - check your .env file")
@@ -75,10 +79,22 @@ async def safe_send_bytes(websocket: WebSocket, payload: bytes):
     try:
         await websocket.send_bytes(payload)
     except Exception:
-        logger.debug("send_bytes failed; socket likely closed mid-send")
+        logger.debug("send_bytes failed; socket likely closed mid-send") 
+
+# generate the summary of old messages 
+async def generate_summary(old_messages: list):
+    formatted_prompt = SUMMARY_PROMPT.format(history=old_messages)
+    summary = await asyncio.to_thread(
+        client.chat.completions.create,
+        model=SUMMARY_MODEL,
+        temperature=0.6,
+        max_tokens=300,
+        messages=[{"role": "system", "content": formatted_prompt}],
+    )
+    return summary.choices[0].message.content
 
 
-async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int, history: list):
+async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int, history: list,cache : dict):
     """
     Runs STT -> LLM -> TTS for a single user turn as a cancellable background
     task. If the client sends an "interrupt" for this turn_id, the endpoint
@@ -97,13 +113,13 @@ async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int,
         """
          to_thread = Go sit in the corner, take all the time and internet 
          bandwidth you need to talk to the server, and let me know when 
-         you're done. In the meantime, I’ve got more live audio to capture, 
+         you're done. In the meantime, I've got more live audio to capture,
          and I can't afford to freeze
          """
         transcription = await asyncio.to_thread(
             groq_client.audio.transcriptions.create,
             file=audio_file,
-            model="whisper-large-v3",
+            model=STT_MODEL,
             response_format="json",
             temperature=0.0,
         )
@@ -115,13 +131,25 @@ async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int,
             return
 
         # --- Step 2: LLM response ---
+        
+        # ----History control and cache..
         history.append({"role": "user", "content": transcript})
-        # only latest 5 things is included in history
-        latest_history = history[-6:] 
+        
+        try:
+            if len(history) >= (2 * chat_threshold):
+                print("well inside summary")
+                summary_text = await generate_summary(history[:2 * chat_threshold])
+                cache["summary"] = summary_text
+                del history[:2 * chat_threshold]
+                history.insert(0, {"role": "system", "content": summary_text}) 
+        except Exception:
+            logger.exception("Summary generation failed; continuing without trimming")
+            # persist to DB here
+        print("here is hirtory ->",history)
         completion = await asyncio.to_thread(
             client.chat.completions.create,
-            model=OPENROUTER_CHAT_MODEL,
-            messages=[{"role": "system", "content": SYSTEM_PROMPT}, *latest_history], # *history -> so we get {his1},{his2}.. without *  we get [{his1},{his2}..]
+            model=TTT_MODEL,
+            messages=[{"role": "system", "content": SYSTEM_PROMPT}, *history],
         )
         ai_text_reply = (completion.choices[0].message.content or "").strip()
 
@@ -129,14 +157,14 @@ async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int,
             logger.warning("AI did not generate a response; skipping TTS")
             return
 
-        history.append({"role": "assistant", "content": ai_text_reply})
+        history.append({"role": "assistant", "content": ai_text_reply}) 
         await safe_send_text(websocket, json.dumps({"type": "response", "text": ai_text_reply}))
 
         # --- Step 3: Text-to-speech ---
         try:
             tts = await asyncio.to_thread(
                 client.audio.speech.create,
-                model="hexgrad/kokoro-82m",
+                model=TTS_MODEL,
                 input=ai_text_reply,
                 voice="af_alloy",
                 response_format="mp3",
@@ -174,7 +202,7 @@ async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int,
         await safe_send_text(websocket, json.dumps({"type": "error", "text": "Processing failed"}))
 
 
-@app.websocket("/ws/upload-endpoint")
+@app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     # Optional auth: reject the connection before accepting if a token is configured
     if WS_AUTH_TOKEN:
@@ -186,7 +214,8 @@ async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
 
     audio_bytes = b""       # Holds the current phrase's incoming mic audio
-    conversation_history = []  # [{"role": "user"/"assistant", "content": ...}, ...]
+    conversation_history = []  # [{"role": "user"/"assistant", "content": ...}, ...] 
+    cache = {"summary":"None"} # for the efficiency...
 
     current_task: asyncio.Task | None = None
     current_turn_id: int | None = None
@@ -259,7 +288,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 current_turn_id = turn_id
                 current_task = asyncio.create_task(
-                    process_turn(websocket, current_audio, turn_id, conversation_history)
+                    process_turn(websocket, current_audio, turn_id, conversation_history,cache)
                 )
                 continue
 
