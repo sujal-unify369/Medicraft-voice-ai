@@ -1,3 +1,4 @@
+from sqlalchemy.sql.functions import current_date
 import os
 import io
 import json
@@ -41,7 +42,8 @@ WS_AUTH_TOKEN = os.getenv("WS_AUTH_TOKEN")
 STT_MODEL = os.getenv("STT_MODEL")
 TTT_MODEL = os.getenv("TTT_MODEL")  
 TTS_MODEL = os.getenv("TTS_MODEL")
-SUMMARY_MODEL = os.getenv("SUMMARY_MODEL") 
+SUMMARY_MODEL = os.getenv("SUMMARY_MODEL")  
+EXTRACTION_MODEL = os.getenv("EXTRACTION_MODEL") 
 
 if not OPENROUTER_API_KEY:
     raise RuntimeError("OPENROUTER_API_KEY is not set - check your .env file")
@@ -100,6 +102,24 @@ async def generate_summary(old_messages: list):
         messages=[{"role": "system", "content": formatted_prompt}],
     )
     return summary.choices[0].message.content 
+
+# IMPORTANT THING EXTRACKER 
+async def extract_text(messages: list): 
+    formatted_prompt = EXTRACTION_PROMPT.format(
+        current_date = date_today, 
+        history= messages
+    )
+    res = await asyncio.to_thread(
+        groq_client.chat.completions.create(
+            model=EXTRACTION_MODEL,
+            temperature=0.5, 
+            response_format= {
+                type: "json_schema"
+            },
+            messages=[{"role":"system","content":formatted_prompt}]
+        )
+    )
+    return res.choices[0].message.content
 
 # store data in database
 def _save_transcripts_blocking(session_id: str, transcriptions_list: list):
@@ -188,7 +208,8 @@ async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int,
         # if history is long and no summary is currently in flight, kick one off in background
         if len(history) >= (2 * chat_threshold) and cache.get("summary_task") is None:
             cache["summary_span"] = 2 * chat_threshold
-            cache["summary_task"] = asyncio.create_task(generate_summary(history[:2 * chat_threshold]))
+            cache["summary_task"] = asyncio.create_task(generate_summary(history[:2 * chat_threshold])) 
+            result = asyncio.create_task(extract_text(history))
         completion = await asyncio.to_thread(
             client.chat.completions.create,
             model=TTT_MODEL,
