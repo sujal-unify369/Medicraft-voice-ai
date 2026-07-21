@@ -29,6 +29,7 @@ IMPORTANT - CONVERSATION CONTINUITY:
 
 Keep responses concise (1-2 sentences typically).
 Be conversational and natural, not robotic.
+Do not output any JSON, labels, or structured data — only the spoken reply.
 """
 
 SUMMARY_PROMPT = """
@@ -45,4 +46,31 @@ Keep it extremely brief and precise. Eliminate all conversational filler.
 
 Chat History:
 {history}
+"""
+
+EXTRACTION_PROMPT = """
+You are a data extraction tool. You will be given a conversation between a payment 
+collection assistant and a patient (John Smith, balance $245.00, due July 25, 2026).
+
+Read the full conversation and extract the patient's payment commitment status.
+
+Output ONLY valid JSON, no other text, no markdown, no explanation. Use exactly this shape:
+
+{
+  "agreed": "yes" | "no" | "pending",
+  "date": "dd-mm-yyyy" | null,
+  "amount": number | null
+}
+
+Rules:
+- "agreed": "yes" only if the patient has clearly committed to paying (full or partial). 
+  "no" only if the patient has clearly declined or refused to pay. 
+  "pending" if the conversation hasn't reached a clear commitment yet.
+- "date": the date the patient agreed to pay, converted to dd-mm-yyyy. 
+  If the patient used a relative date (e.g. "next Friday", "in two weeks"), resolve it 
+  using today's date: {current_date}. If no date was discussed, use null.
+- "amount": the numeric dollar amount the patient agreed to pay (e.g. 245.00 or 100.00). 
+  If no amount was discussed or agreed, use null.
+- If "agreed" is "no" or "pending", "date" and "amount" should be null unless the patient 
+  proposed a specific future date/amount even while not fully agreeing yet.
 """
