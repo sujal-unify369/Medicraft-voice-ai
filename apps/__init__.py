@@ -1,2 +1,22 @@
-__version__ = "1.0.0"
-__title__ = "Voice AI-Application"
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from apps.routes import router
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title="Medicraft Voice AI API",
+        description="Voice AI-enabled conversation and data extraction system",
+        version="1.0.0",
+    )
+    
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    
+    app.include_router(router)
+    
+    return app
