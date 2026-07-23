@@ -1,3 +1,4 @@
+from sqlalchemy.sql.functions import current_date
 import os
 import io
 import json
@@ -11,16 +12,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.websockets import WebSocketState
 from openai import OpenAI
 from groq import Groq
-from apps.prompts import SYSTEM_PROMPT,SUMMARY_PROMPT
+from apps.prompts import SYSTEM_PROMPT,SUMMARY_PROMPT,EXTRACTION_PROMPT
+from sqlalchemy import create_engine, text 
+from datetime import date
 
 load_dotenv() 
 
 #CHAT THRESHHOLD 
 chat_threshold = int(os.getenv('CHAT_THRESHOLD'))
+date_today = date.today()
 
 # -- logging basic config 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("voice_pipeline")
+
+#database config 
+DATABASE_URL = os.getenv("POSTGRE_URL") 
+# 2. Connect to the database
+engine = create_engine(DATABASE_URL)
 
 # --- Fail fast if required env vars are missing ---
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
@@ -33,7 +42,8 @@ WS_AUTH_TOKEN = os.getenv("WS_AUTH_TOKEN")
 STT_MODEL = os.getenv("STT_MODEL")
 TTT_MODEL = os.getenv("TTT_MODEL")  
 TTS_MODEL = os.getenv("TTS_MODEL")
-SUMMARY_MODEL = os.getenv("SUMMARY_MODEL") 
+SUMMARY_MODEL = os.getenv("SUMMARY_MODEL")  
+EXTRACTION_MODEL = os.getenv("EXTRACTION_MODEL") 
 
 if not OPENROUTER_API_KEY:
     raise RuntimeError("OPENROUTER_API_KEY is not set - check your .env file")
@@ -91,7 +101,54 @@ async def generate_summary(old_messages: list):
         max_tokens=300,
         messages=[{"role": "system", "content": formatted_prompt}],
     )
-    return summary.choices[0].message.content
+    return summary.choices[0].message.content 
+
+# IMPORTANT THING EXTRACKER 
+async def extract_text(messages: list): 
+    formatted_prompt = EXTRACTION_PROMPT.format(
+        current_date = date_today, 
+        history= messages
+    )
+    res = await asyncio.to_thread(
+        groq_client.chat.completions.create(
+            model=EXTRACTION_MODEL,
+            temperature=0.5, 
+            response_format= {
+                type: "json_schema"
+            },
+            messages=[{"role":"system","content":formatted_prompt}]
+        )
+    )
+    return res.choices[0].message.content
+
+# store data in database
+def _save_transcripts_blocking(session_id: str, transcriptions_list: list):
+    with engine.connect() as conn:
+        query = text("""
+            INSERT INTO voice_sessions (session_id, session_data)
+            VALUES (
+                :session_id, 
+                jsonb_build_object(
+                    'transcriptions', CAST(:transcriptions AS jsonb)
+                )
+            )
+            ON CONFLICT (session_id) 
+            DO UPDATE SET session_data = jsonb_set(
+                voice_sessions.session_data, 
+                '{transcriptions}', 
+                (voice_sessions.session_data->'transcriptions') || CAST(:transcriptions AS jsonb)
+            );
+        """)
+
+        conn.execute(query, {
+            "session_id": session_id,
+            "transcriptions": json.dumps(transcriptions_list)
+        })
+        conn.commit()
+async def add_data_to_db(session_id: str, transcriptions_list: list): 
+    # Offload the blocking DB call to a separate thread!
+    # This returns instantly to the event loop, keeping audio perfectly smooth.
+    await asyncio.to_thread(_save_transcripts_blocking, session_id, transcriptions_list) 
 
 
 async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int, history: list,cache : dict):
@@ -142,7 +199,6 @@ async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int,
                 cache["summary"] = summary_text
                 del history[:cache["summary_span"]]
                 history.insert(0, {"role": "system", "content": summary_text})
-                history.insert(1,{"role": "user", "content": transcript})
                 # persist to DB here
             except Exception:
                 logger.exception("Background summary generation failed; discarding")
@@ -152,9 +208,8 @@ async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int,
         # if history is long and no summary is currently in flight, kick one off in background
         if len(history) >= (2 * chat_threshold) and cache.get("summary_task") is None:
             cache["summary_span"] = 2 * chat_threshold
-            print("well inside the summary")
-            cache["summary_task"] = asyncio.create_task(generate_summary(history[:2 * chat_threshold]))
-        print("here is the history -> ",history)
+            cache["summary_task"] = asyncio.create_task(generate_summary(history[:2 * chat_threshold])) 
+            result = asyncio.create_task(extract_text(history))
         completion = await asyncio.to_thread(
             client.chat.completions.create,
             model=TTT_MODEL,
@@ -166,7 +221,8 @@ async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int,
             logger.warning("AI did not generate a response; skipping TTS")
             return
 
-        history.append({"role": "assistant", "content": ai_text_reply}) 
+        history.append({"role": "assistant", "content": ai_text_reply})  
+        asyncio.create_task(add_data_to_db("1",history[-2:]))
         await safe_send_text(websocket, json.dumps({"type": "response", "text": ai_text_reply}))
 
         # --- Step 3: Text-to-speech ---
