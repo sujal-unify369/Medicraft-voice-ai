@@ -13,7 +13,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 from starlette.websockets import WebSocketState
 
 from apps.config import WS_AUTH_TOKEN, MAX_AUDIO_CHUNK_SIZE
-from apps.helpers.helpers import safe_send_text
+from apps.helpers import safe_send_text
 from apps.workflows.workflows import process_turn
 
 logger = logging.getLogger("voice_pipeline")

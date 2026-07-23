@@ -11,7 +11,6 @@ import json
 import asyncio
 import logging
 import traceback
-from datetime import date
 
 from fastapi import WebSocket
 
@@ -19,49 +18,15 @@ from apps.config import (
     STT_MODEL,
     TTT_MODEL,
     TTS_MODEL,
-    SUMMARY_MODEL,
-    EXTRACTION_MODEL,
     CHAT_THRESHOLD,
 )
-from apps.services.ai_clients import client, groq_client
-from apps.services.database import add_data_to_db
-from apps.helpers.helpers import safe_send_text, safe_send_bytes
-from apps.prompts import SYSTEM_PROMPT, SUMMARY_PROMPT, EXTRACTION_PROMPT
+from apps.services import client, groq_client
+from apps.infrastructure import add_data_to_db
+from apps.helpers import safe_send_text, safe_send_bytes
+from apps.prompts import SYSTEM_PROMPT
+from apps.helpers import generate_summary,extract_text
 
 logger = logging.getLogger("voice_pipeline")
-date_today = date.today()
-
-
-# ── Summary generation ──────────────────────────────────────────
-async def generate_summary(old_messages: list):
-    """Generate a concise summary of older conversation history."""
-    formatted_prompt = SUMMARY_PROMPT.format(history=old_messages)
-    summary = await asyncio.to_thread(
-        client.chat.completions.create,
-        model=SUMMARY_MODEL,
-        temperature=0.6,
-        max_tokens=300,
-        messages=[{"role": "system", "content": formatted_prompt}],
-    )
-    return summary.choices[0].message.content
-
-
-# ── Structured data extraction ──────────────────────────────────
-async def extract_text(messages: list):
-    """Extract structured payment commitment data from conversation."""
-    formatted_prompt = EXTRACTION_PROMPT.format(
-        current_date=date_today,
-        history=messages,
-    )
-    res = await asyncio.to_thread(
-        groq_client.chat.completions.create,
-        model=EXTRACTION_MODEL,
-        temperature=0.5,
-        response_format={"type": "json_object"},
-        messages=[{"role": "system", "content": formatted_prompt}],
-    )
-    return res.choices[0].message.content
-
 
 # ── Full turn pipeline: STT → LLM → TTS ────────────────────────
 async def process_turn(
