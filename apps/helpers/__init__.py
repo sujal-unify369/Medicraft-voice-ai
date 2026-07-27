@@ -1,14 +1,16 @@
 from .sending_text_helper import safe_send_text, safe_send_bytes 
 from .conversation_processor import generate_summary,extract_text 
-from .human_audio import check_vad,pcm_to_wav_bytes 
+from .convertor import pcm_to_wav_bytes,resample_48k_to_16k
 from .tts import tts_pipeline
+from .vad import VADSession
 
 __all__ = [
     "safe_send_text",
     "safe_send_bytes",
     "generate_summary",
     "extract_text",
-    "check_vad",
     "pcm_to_wav_bytes",
+    "resample_48k_to_16k",
     "tts_pipeline",
+    "VADSession",
 ]

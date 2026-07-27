@@ -2,6 +2,7 @@
 test.py
 test3.py
 
+*.py[cod]
 __pycache__/ 
 .ruff_cache 
 chatroom 
@@ -22,5 +23,5 @@ test2.py
 output.mp3 
 insurance_payments 
 test  
-vad.py 
+vadd.py 
 test.html 

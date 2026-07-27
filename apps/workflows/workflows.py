@@ -45,7 +45,11 @@ async def process_turn(
     """
     try:
         # --- Step 1: Speech-to-text ---
-        wav_bytes = pcm_to_wav_bytes(current_audio, sample_rate=16000)
+        wav_bytes = pcm_to_wav_bytes(current_audio, sample_rate=16000) 
+
+        # TEMP DEBUG — remove after diagnosing
+        with open(f"debug_turn_{turn_id}.wav", "wb") as f:
+            f.write(wav_bytes)
         audio_file = ("live_audio.wav", io.BytesIO(wav_bytes))
 
         size_in_kb = len(wav_bytes) / 1024
@@ -58,7 +62,7 @@ async def process_turn(
             temperature=0.0,
         )
         transcript = (transcription.text or "").strip()
-        await safe_send_text(websocket, json.dumps({"type": "transcription", "text": transcript}))
+        await safe_send_text(websocket, json.dumps({"type": "transcription", "text": transcript})) 
 
         if not transcript:
             logger.warning("Empty transcript; skipping LLM/TTS for turn %s", turn_id)
@@ -94,7 +98,6 @@ async def process_turn(
             messages=[{"role": "system", "content": SYSTEM_PROMPT}, *history],
             stream=True,
         )
-
         tts_queue: asyncio.Queue = asyncio.Queue()
         tts_task = asyncio.create_task(
             tts_pipeline(tts_queue, websocket, turn_id, client, TTS_MODEL)
@@ -102,6 +105,7 @@ async def process_turn(
 
         ai_text_reply = ""
         buffer = ""
+        first_chunk_sent = False   # <-- moved here, persists across the whole stream
 
         async for chunk in llm_stream:
             delta = chunk.choices[0].delta.content or ""
@@ -111,12 +115,10 @@ async def process_turn(
             ai_text_reply += delta
             buffer += delta
 
-            # stream tokens to the frontend as they arrive
             await safe_send_text(
                 websocket, json.dumps({"type": "response_chunk", "text": delta})
             )
-            # flush on sentence boundaries so TTS gets natural phrases
-            first_chunk_sent = False
+
             while True:
                 pattern = FIRST_CHUNK_RE if not first_chunk_sent else SENTENCE_END_RE
                 match = pattern.search(buffer)
@@ -127,10 +129,9 @@ async def process_turn(
                 if sentence:
                     await tts_queue.put(sentence)
                     first_chunk_sent = True
-
-        # flush whatever's left (LLM may not end on punctuation)
-        if buffer.strip():
-            await tts_queue.put(buffer.strip())
+                # flush whatever's left (LLM may not end on punctuation)
+                if buffer.strip():
+                    await tts_queue.put(buffer.strip())
 
         # signal worker to stop, then wait for all queued audio to finish sending
         await tts_queue.put(None)
