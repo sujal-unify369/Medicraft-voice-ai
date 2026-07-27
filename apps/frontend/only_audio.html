@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Voice Assistant</title>
+  <style>
+    body { font-family: sans-serif; max-width: 600px; margin: 40px auto; padding: 0 20px; }
+    .box { border: 1px solid #ccc; border-radius: 8px; padding: 16px; margin-top: 12px; min-height: 80px; white-space: pre-wrap; }
+    button { padding: 12px 24px; font-size: 16px; cursor: pointer; background: #222; color: #fff; border: none; border-radius: 6px; }
+    .status { font-size: 14px; color: #666; margin-top: 12px; }
+  </style>
+</head>
+<body>
+
+  <h2>Voice Assistant</h2>
+  <button id="startBtn">Start</button>
+  <div id="status" class="status"></div>
+
+  <h3>Transcription (User)</h3>
+  <div id="transcription" class="box"><em>Waiting to start...</em></div>
+
+  <h3>AI Reply</h3>
+  <div id="aiReply" class="box"><em>Waiting to start...</em></div>
+
+  <!-- Audio element for playing synthesized TTS voice -->
+  <audio id="ttsPlayer" style="display: none;"></audio>
+
+  <script>
+    const startBtn = document.getElementById('startBtn');
+    const transcriptionBox = document.getElementById('transcription');
+    const aiReplyBox = document.getElementById('aiReply');
+    const statusDiv = document.getElementById('status');
+    const ttsPlayer = document.getElementById('ttsPlayer');
+
+    let audioQueue = [];
+    let isPlaying = false;
+
+    function playNext() {
+      if (audioQueue.length === 0) {
+        isPlaying = false;
+        return;
+      }
+      isPlaying = true;
+      const blob = audioQueue.shift();
+      const url = URL.createObjectURL(blob);
+      ttsPlayer.src = url;
+      ttsPlayer.play().catch(err => {
+        console.warn("Playback failed:", err);
+        playNext();
+      });
+    }
+
+    ttsPlayer.onended = () => {
+      playNext();
+    };
+
+    startBtn.onclick = async () => {
+      // Hide button once clicked so it stays running
+      startBtn.style.display = 'none';
+      statusDiv.innerText = "Connecting...";
+
+      try {
+        // 1. Connect WebSocket to your backend server dynamically
+        let wsUrl = 'ws://127.0.0.1:8000/ws';
+        if (window.location.protocol !== 'file:') {
+          const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+          wsUrl = `${protocol}//${window.location.host}/ws`;
+        }
+        const ws = new WebSocket(wsUrl);
+        ws.binaryType = 'arraybuffer';
+
+        ws.onopen = () => {
+          statusDiv.innerText = "Streaming active...";
+          transcriptionBox.innerHTML = "<em>Listening...</em>";
+          aiReplyBox.innerHTML = "<em>Waiting for response...</em>";
+        };
+
+        ws.onclose = () => {
+          statusDiv.innerText = "Disconnected.";
+          startBtn.style.display = 'inline-block';
+        };
+
+        ws.onerror = (err) => {
+          statusDiv.innerText = "Connection error.";
+          console.error(err);
+        };
+
+        ws.onmessage = (event) => {
+          // A. Handle incoming binary audio chunks
+          if (event.data instanceof ArrayBuffer) {
+            const audioBlob = new Blob([event.data], { type: 'audio/mpeg' });
+            audioQueue.push(audioBlob);
+            if (!isPlaying) {
+              playNext();
+            }
+            return;
+          }
+
+          // B. Handle incoming text / JSON messages
+          try {
+            const data = JSON.parse(event.data);
+            
+            if (data.type === 'transcription') {
+              transcriptionBox.innerText = data.text;
+              // Reset the reply box as the user has started speaking a new turn
+              aiReplyBox.innerText = "";
+            } else if (data.type === 'response_chunk') {
+              if (aiReplyBox.innerHTML.includes('Waiting for response...')) {
+                aiReplyBox.innerText = "";
+              }
+              aiReplyBox.innerText += data.text;
+            } else if (data.type === 'response') {
+              aiReplyBox.innerText = data.text;
+            } else if (data.type === 'interrupted') {
+              // Halt current playback and empty queue on barge-in
+              ttsPlayer.pause();
+              ttsPlayer.currentTime = 0;
+              audioQueue = [];
+              isPlaying = false;
+              statusDiv.innerText = "Interrupted - listening...";
+            }
+          } catch (e) {
+            console.warn("Failed to parse text message:", event.data);
+          }
+        };
+
+        // 2. Request Mic access (Browsers require this click event to grant audio permission)
+        const mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+        
+        const source = audioContext.createMediaStreamSource(mediaStream);
+        const processor = audioContext.createScriptProcessor(4096, 1, 1);
+        
+        processor.onaudioprocess = (e) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+
+          const inputData = e.inputBuffer.getChannelData(0);
+          
+          // Convert 32-bit Float PCM to 16-bit Int PCM (16kHz)
+          const pcm16 = new Int16Array(inputData.length);
+          for (let i = 0; i < inputData.length; i++) {
+            let s = Math.max(-1, Math.min(1, inputData[i]));
+            pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+          }
+
+          // Stream audio chunk straight to backend
+          ws.send(pcm16.buffer);
+        };
+
+        source.connect(processor);
+        processor.connect(audioContext.destination);
+
+      } catch (err) {
+        statusDiv.innerText = "Error: " + err.message;
+        startBtn.style.display = 'inline-block'; // Show button again if user denies permission or fails
+      }
+    };
+  </script>
+</body>
+</html>

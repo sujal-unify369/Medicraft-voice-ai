@@ -1,3 +1,4 @@
+from httpcore import stream
 from sqlalchemy.sql.functions import current_date
 import os
 import io
@@ -5,13 +6,14 @@ import json
 import asyncio
 import logging
 import traceback
+import re
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.websockets import WebSocketState
-from openai import OpenAI
-from groq import Groq
+from openai import AsyncOpenAI
+from groq import AsyncGroq
 from apps.prompts import SYSTEM_PROMPT,SUMMARY_PROMPT,EXTRACTION_PROMPT
 from sqlalchemy import create_engine, text 
 from datetime import date
@@ -62,11 +64,11 @@ app.add_middleware(
 # Max audio chunk size: 10 MB (enforced in the receive loop below)
 MAX_AUDIO_CHUNK_SIZE = 10 * 1024 * 1024
 
-client = OpenAI(
+client = AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=OPENROUTER_API_KEY,
 )
-groq_client = Groq(api_key=GROQ_API_KEY)
+groq_client = AsyncGroq(api_key=GROQ_API_KEY)
 
 
 # it is for sending the ai response and transcription to the frontend to prevent crash
@@ -151,6 +153,33 @@ async def add_data_to_db(session_id: str, transcriptions_list: list):
     await asyncio.to_thread(_save_transcripts_blocking, session_id, transcriptions_list) 
 
 
+# to stream ttt feed sentence directly into tts 
+async def token_to_sentence_stream(llm_stream):
+    """
+    Accepts streamed LLM tokens and yields full sentences
+    as soon as sentence boundary punctuation is detected.
+    """
+    buffer = ""
+    sentence_pattern = re.compile(r'([.!?])(?:\s+|$)')
+
+    async for chunk in llm_stream:
+        token = chunk.choices[0].delta.content or ""
+        buffer += token
+
+        while True:
+            match = sentence_pattern.search(buffer)
+            if not match:
+                break
+            split_pos = match.end()
+            sentence = buffer[:split_pos].strip()
+            buffer = buffer[split_pos:]
+            if sentence:
+                yield sentence
+
+    if buffer.strip():
+        yield buffer.strip()
+
+
 async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int, history: list,cache : dict):
     """
     Runs STT -> LLM -> TTS for a single user turn as a cancellable background
@@ -173,13 +202,14 @@ async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int,
          you're done. In the meantime, I've got more live audio to capture,
          and I can't afford to freeze
          """
-        transcription = await asyncio.to_thread(
-            groq_client.audio.transcriptions.create,
+        transcription = await groq_client.audio.transcriptions.create(
             file=audio_file,
             model=STT_MODEL,
             response_format="json",
             temperature=0.0,
         )
+        transcript = (transcription.text or "").strip()
+        print("trascripsion  : -> ",transcript)
         transcript = (transcription.text or "").strip()
         await safe_send_text(websocket, json.dumps({"type": "transcription", "text": transcript}))
 
@@ -214,6 +244,7 @@ async def process_turn(websocket: WebSocket, current_audio: bytes, turn_id: int,
             client.chat.completions.create,
             model=TTT_MODEL,
             messages=[{"role": "system", "content": SYSTEM_PROMPT}, *history],
+            stream=True
         )
         ai_text_reply = (completion.choices[0].message.content or "").strip()
 

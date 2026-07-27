@@ -11,6 +11,7 @@ import json
 import asyncio
 import logging
 import traceback
+import re
 
 from fastapi import WebSocket
 
@@ -18,15 +19,15 @@ from apps.config import (
     STT_MODEL,
     TTT_MODEL,
     TTS_MODEL,
-    CHAT_THRESHOLD,
 )
 from apps.services import client, groq_client
 from apps.infrastructure import add_data_to_db
-from apps.helpers import safe_send_text, safe_send_bytes
+from apps.helpers import safe_send_text, generate_summary, extract_text, pcm_to_wav_bytes, tts_pipeline
 from apps.prompts import SYSTEM_PROMPT
-from apps.helpers import generate_summary,extract_text
 
 logger = logging.getLogger("voice_pipeline")
+SENTENCE_END_RE = re.compile(r"[.!?]+[\s\n]|\n+")
+FIRST_CHUNK_RE = re.compile(r"[.!?,]+[\s\n]|\n+")
 
 # ── Full turn pipeline: STT → LLM → TTS ────────────────────────
 async def process_turn(
@@ -40,17 +41,17 @@ async def process_turn(
     Runs STT -> LLM -> TTS for a single user turn as a cancellable background
     task. If the client sends an "interrupt" for this turn_id, the endpoint
     calls .cancel() on the asyncio.Task wrapping this coroutine, which raises
-    CancelledError at the next await point (each asyncio.to_thread call is a
-    cancellation point).
+    CancelledError at the next await point.
     """
     try:
         # --- Step 1: Speech-to-text ---
-        audio_file = ("live_audio.webm", io.BytesIO(current_audio))
-        size_in_kb = len(current_audio) / 1024
+        wav_bytes = pcm_to_wav_bytes(current_audio, sample_rate=16000)
+        audio_file = ("live_audio.wav", io.BytesIO(wav_bytes))
+
+        size_in_kb = len(wav_bytes) / 1024
         print(f"Audio chunk size: {size_in_kb:.2f} KB")
 
-        transcription = await asyncio.to_thread(
-            groq_client.audio.transcriptions.create,
+        transcription = await groq_client.audio.transcriptions.create(
             file=audio_file,
             model=STT_MODEL,
             response_format="json",
@@ -63,8 +64,6 @@ async def process_turn(
             logger.warning("Empty transcript; skipping LLM/TTS for turn %s", turn_id)
             return
 
-        # --- Step 2: LLM response ---
-
         # ---- History control and cache
         history.append({"role": "user", "content": transcript})
 
@@ -75,13 +74,13 @@ async def process_turn(
                 cache["summary"] = summary_text
                 del history[:cache["summary_span"]]
                 history.insert(0, {"role": "system", "content": summary_text})
-                # persist to DB here
             except Exception:
                 logger.exception("Background summary generation failed; discarding")
             finally:
                 cache["summary_task"] = None
 
         # if history is long and no summary is currently in flight, kick one off
+        from apps.config import CHAT_THRESHOLD
         if len(history) >= (2 * CHAT_THRESHOLD) and cache.get("summary_task") is None:
             cache["summary_span"] = 2 * CHAT_THRESHOLD
             cache["summary_task"] = asyncio.create_task(
@@ -89,47 +88,63 @@ async def process_turn(
             )
             result = asyncio.create_task(extract_text(history))
 
-        completion = await asyncio.to_thread(
-            client.chat.completions.create,
+        # --- Step 2: LLM response, streamed straight into TTS ---
+        llm_stream = await client.chat.completions.create(
             model=TTT_MODEL,
             messages=[{"role": "system", "content": SYSTEM_PROMPT}, *history],
+            stream=True,
         )
-        ai_text_reply = (completion.choices[0].message.content or "").strip()
 
+        tts_queue: asyncio.Queue = asyncio.Queue()
+        tts_task = asyncio.create_task(
+            tts_pipeline(tts_queue, websocket, turn_id, client, TTS_MODEL)
+        )
+
+        ai_text_reply = ""
+        buffer = ""
+
+        async for chunk in llm_stream:
+            delta = chunk.choices[0].delta.content or ""
+            if not delta:
+                continue
+
+            ai_text_reply += delta
+            buffer += delta
+
+            # stream tokens to the frontend as they arrive
+            await safe_send_text(
+                websocket, json.dumps({"type": "response_chunk", "text": delta})
+            )
+            # flush on sentence boundaries so TTS gets natural phrases
+            first_chunk_sent = False
+            while True:
+                pattern = FIRST_CHUNK_RE if not first_chunk_sent else SENTENCE_END_RE
+                match = pattern.search(buffer)
+                if not match:
+                    break
+                boundary = match.end()
+                sentence, buffer = buffer[:boundary].strip(), buffer[boundary:]
+                if sentence:
+                    await tts_queue.put(sentence)
+                    first_chunk_sent = True
+
+        # flush whatever's left (LLM may not end on punctuation)
+        if buffer.strip():
+            await tts_queue.put(buffer.strip())
+
+        # signal worker to stop, then wait for all queued audio to finish sending
+        await tts_queue.put(None)
+        await tts_task
+
+        ai_text_reply = ai_text_reply.strip()
         if not ai_text_reply:
-            logger.warning("AI did not generate a response; skipping TTS")
+            logger.warning("AI did not generate a response; skipping history append")
             return
 
         history.append({"role": "assistant", "content": ai_text_reply})
-        asyncio.create_task(add_data_to_db("1", history[-2:]))
-        await safe_send_text(websocket, json.dumps({"type": "response", "text": ai_text_reply}))
-
-        # --- Step 3: Text-to-speech ---
-        try:
-            tts = await asyncio.to_thread(
-                client.audio.speech.create,
-                model=TTS_MODEL,
-                input=ai_text_reply,
-                voice="af_alloy",
-                response_format="mp3",
-            )
-            audio_bytes_out = tts.read()
-
-            # Tell the frontend which turn this audio belongs to, so it can
-            # drop it if the turn was interrupted in the meantime.
-            await safe_send_text(websocket, json.dumps({"type": "audio_meta", "turn_id": turn_id}))
-            await safe_send_bytes(websocket, audio_bytes_out)
-        except Exception as e:
-            logger.error("[TTS error] %s", e)
-            traceback.print_exc()
-            await safe_send_text(
-                websocket, json.dumps({"type": "error", "text": "Audio generation failed"})
-            )
-
     except asyncio.CancelledError:
         logger.info("Turn %s cancelled (barge-in)", turn_id)
         raise
-
     except Exception as e:
         logger.error("[Turn error] %s", e)
         traceback.print_exc()

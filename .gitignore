@@ -17,8 +17,10 @@ voice
 index.html 
 testing.py
 locustfile.py 
-test2.html
+test2.html 
+test2.py
 output.mp3 
 insurance_payments 
-test 
-test2.html
+test  
+vad.py 
+test.html 
