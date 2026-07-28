@@ -28,46 +28,61 @@
     const aiReplyBox = document.getElementById('aiReply');
     const statusDiv = document.getElementById('status');
 
-    // Low-Latency Web Audio API variables for Playback
-    let audioContext = null;
-    let nextStartTime = 0; // Tracks precise scheduling time for the next audio chunk
+    // ── Two separate AudioContexts ─────────────────────────────────
+    // micContext:      ONLY captures/sends mic audio. Never touched by
+    //                   barge-in, so recording never breaks after an interrupt.
+    // playbackContext: ONLY plays TTS audio. Safe to stop instantly on
+    //                   barge-in without affecting the mic pipeline at all.
+    let micContext = null;
+    let playbackContext = null;
+
+    let nextStartTime = 0;       // scheduling cursor for gapless playback
+    let activeSources = [];      // every currently scheduled/playing source node
 
     /**
-     * Schedules raw float32 PCM audio data to play sequentially without gaps
+     * Schedules raw float32 PCM audio data to play sequentially without gaps.
      */
-    function playAudioChunk(float32Array, sampleRate = 24000) { // Set sampleRate matching your TTS output (e.g. 24000 or 16000)
-      if (!audioContext) return;
+    function playAudioChunk(float32Array, sampleRate = 24000) { // Adjust to match your backend TTS sample rate
+      if (!playbackContext) return;
 
-      // Create an audio buffer for 1 channel
-      const audioBuffer = audioContext.createBuffer(1, float32Array.length, sampleRate);
+      const audioBuffer = playbackContext.createBuffer(1, float32Array.length, sampleRate);
       audioBuffer.getChannelData(0).set(float32Array);
 
-      // Create a buffer source node
-      const source = audioContext.createBufferSource();
+      const source = playbackContext.createBufferSource();
       source.buffer = audioBuffer;
-      source.connect(audioContext.destination);
+      source.connect(playbackContext.destination);
 
-      // Core magic: schedule it perfectly right after the previous chunk ends
-      const currentTime = audioContext.currentTime;
+      const currentTime = playbackContext.currentTime;
       if (nextStartTime < currentTime) {
-        nextStartTime = currentTime; 
+        nextStartTime = currentTime;
       }
-      
+
       source.start(nextStartTime);
-      nextStartTime += audioBuffer.duration; // Advance timer by the exact length of this chunk
+      nextStartTime += audioBuffer.duration;
+
+      activeSources.push(source);
+      source.onended = () => {
+        activeSources = activeSources.filter(s => s !== source);
+      };
     }
 
     /**
-     * Clears all pending playback chunks instantly during an interruption
+     * Instantly, synchronously stops EVERY scheduled/playing chunk —
+     * both the one currently sounding and any queued to start moments
+     * later. No close()/recreate and no async wait, so nothing can
+     * sneak out audibly after an interrupt.
      */
     function stopAllPlayback() {
-      if (audioContext) {
-        // Suspend or recreate the context to purge the hardware buffer instantly
-        audioContext.close().then(() => {
-          audioContext = new (window.AudioContext || window.webkitAudioContext)();
-          nextStartTime = 0;
-        });
-      }
+      activeSources.forEach(src => {
+        try {
+          src.stop(0);
+          src.disconnect();
+        } catch (e) {
+          // Already ended/stopped — fine, ignore.
+        }
+      });
+      activeSources = [];
+      nextStartTime = playbackContext ? playbackContext.currentTime : 0;
     }
 
     startBtn.onclick = async () => {
@@ -75,8 +90,9 @@
       statusDiv.innerText = "Connecting...";
 
       try {
-        // 1. Initialize Unified Audio Context for BOTH mic recording and speaker playback
-        audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        // 1. Separate contexts for mic capture and TTS playback.
+        micContext = new (window.AudioContext || window.webkitAudioContext)();
+        playbackContext = new (window.AudioContext || window.webkitAudioContext)();
 
         let wsUrl = 'ws://127.0.0.1:8000/ws';
         if (window.location.protocol !== 'file:') {
@@ -103,27 +119,24 @@
         };
 
         ws.onmessage = (event) => {
-          // A. Low Latency Handling of Incoming Binary TTS chunks
+          // A. Low-latency handling of incoming binary TTS chunks
           if (event.data instanceof ArrayBuffer) {
-            // Convert binary layout depending on what backend returns. 
-            // Assuming your backend is streaming raw Int16 PCM out of TTS:
             const int16Data = new Int16Array(event.data);
             const float32Data = new Float32Array(int16Data.length);
-            
+
             // Normalize Int16 PCM back into Float32 for Web Audio API
             for (let i = 0; i < int16Data.length; i++) {
               float32Data[i] = int16Data[i] / 32768.0;
             }
 
-            // Instantly schedule playback
-            playAudioChunk(float32Data, 24000); // <-- Adjust 24000 to match your backend TTS sample rate
+            playAudioChunk(float32Data, 24000); // <-- match your backend TTS sample rate
             return;
           }
 
           // B. Handle text messages / JSON structures
           try {
             const data = JSON.parse(event.data);
-            
+
             if (data.type === 'transcription') {
               transcriptionBox.innerText = data.text;
               aiReplyBox.innerText = "";
@@ -134,33 +147,36 @@
               aiReplyBox.innerText += data.text;
             } else if (data.type === 'response') {
               aiReplyBox.innerText = data.text;
-            } else if (data.type === 'interrupted' || data.event === 'stop_audio') {
-              // Halted immediately on server barge-in trigger
+            } else if (data.type === 'interrupted' || data.type === 'clear_audio') {
+              // Backend sends both "interrupted" and "clear_audio" on barge-in —
+              // either one triggers an instant stop.
               stopAllPlayback();
               statusDiv.innerText = "Interrupted - listening...";
+            } else if (data.type === 'error') {
+              statusDiv.innerText = "Error: " + data.text;
             }
           } catch (e) {
             console.warn("Failed to parse text message:", event.data);
           }
         };
 
-        // 2. Request Mic access (Enabling Echo Cancellation is mandatory for Barge-In!)
-        const mediaStream = await navigator.mediaDevices.getUserMedia({ 
+        // 2. Request mic access (Echo cancellation is mandatory for Barge-In!)
+        const mediaStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true, // Stops AI's own voice from self-interrupting
             noiseSuppression: true,
             autoGainControl: true
-          } 
+          }
         });
-        
-        const source = audioContext.createMediaStreamSource(mediaStream);
-        const processor = audioContext.createScriptProcessor(4096, 1, 1);
-        
+
+        const source = micContext.createMediaStreamSource(mediaStream);
+        const processor = micContext.createScriptProcessor(4096, 1, 1);
+
         processor.onaudioprocess = (e) => {
           if (ws.readyState !== WebSocket.OPEN) return;
 
           const inputData = e.inputBuffer.getChannelData(0);
-          
+
           // Convert 32-bit Float PCM to 16-bit Int PCM (16kHz)
           const pcm16 = new Int16Array(inputData.length);
           for (let i = 0; i < inputData.length; i++) {
@@ -172,7 +188,7 @@
         };
 
         source.connect(processor);
-        processor.connect(audioContext.destination);
+        processor.connect(micContext.destination);
 
       } catch (err) {
         statusDiv.innerText = "Error: " + err.message;

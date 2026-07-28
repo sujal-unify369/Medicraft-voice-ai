@@ -63,16 +63,12 @@ async def websocket_endpoint(websocket: WebSocket):
             await safe_send_text(websocket, payload)
 
     async def cancel_current_turn(reason: str):
-        """Mark the turn dead and notify the client IMMEDIATELY, then hand off
-        teardown to a background task so the main receive loop is NEVER blocked
-        waiting on it. The loop must always be free to listen for the next chunk."""
         nonlocal current_task
         if current_task is None or current_task.done():
             return
 
         task_to_cancel = current_task
-        current_task = None                     # free the slot right away
-        # turn_state["active_turn_id"] = -1       # any in-flight sender now drops its chunks
+        current_task = None
 
         try:
             await locked_send_text(json.dumps({"type": "interrupted", "turn_id": current_turn_id, "reason": reason}))
@@ -81,10 +77,7 @@ async def websocket_endpoint(websocket: WebSocket):
             logger.exception("Failed to notify client of barge-in for turn %s", current_turn_id)
 
         task_to_cancel.cancel()
-        # Do NOT await this inline. Let it clean up in the background, bounded
-        # by a timeout, so a stuck HTTP teardown can never freeze the session.
         asyncio.create_task(_reap_cancelled_turn(task_to_cancel, current_turn_id))
-
         logger.info("Signalled cancel for turn %s (%s) — teardown continues in background", current_turn_id, reason)
 
         try:
