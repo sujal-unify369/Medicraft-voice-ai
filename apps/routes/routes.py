@@ -13,7 +13,7 @@ import os
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import HTMLResponse
 
-from apps.config import WS_AUTH_TOKEN, MAX_AUDIO_CHUNK_SIZE
+from apps.config import WS_AUTH_TOKEN
 from apps.helpers import safe_send_text,VADSession,resample_48k_to_16k
 from apps.workflows import process_turn
 
@@ -33,7 +33,6 @@ async def get_index():
 
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-    # ── Optional auth check ──────────────────────────────────────────
     if WS_AUTH_TOKEN and WS_AUTH_TOKEN.strip():
         token = websocket.query_params.get("token")
         if token != WS_AUTH_TOKEN:
@@ -42,25 +41,54 @@ async def websocket_endpoint(websocket: WebSocket):
 
     await websocket.accept()
 
-    # ── Per-connection state (this is the fix: all of this MUST live ──
-    # ── inside the handler, never at module scope) ────────────────────
     vad_session = VADSession(sample_rate=16000)
     conversation_history = []
     cache = {"summary": "None"}
+
+    # Single lock shared by EVERY sender on this connection (main loop,
+    # process_turn, tts_pipeline) so sends never interleave/race.
+    send_lock = asyncio.Lock()
 
     current_task: asyncio.Task | None = None
     current_turn_id: int = 0
 
     SILENCE_THRESHOLD_SEC = 0.7
+    MAX_UTTERANCE_SEC = 20.0
     last_speech_timestamp = None
+    speech_started_at = None
     has_active_speech = False
 
+    async def locked_send_text(payload: str):
+        async with send_lock:
+            await safe_send_text(websocket, payload)
+
+    async def cancel_current_turn(reason: str):
+        nonlocal current_task
+        if current_task is None or current_task.done():
+            return
+        task_to_cancel = current_task
+        task_to_cancel.cancel()
+        try:
+            # Wait for it to actually finish tearing down FIRST — this
+            # guarantees its in-flight send (if any) is done before we
+            # send interrupted/clear_audio, so nothing races on the socket.
+            await task_to_cancel
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("Error while awaiting cancelled turn %s", current_turn_id)
+
+        try:
+            await locked_send_text(json.dumps({"type": "interrupted", "turn_id": current_turn_id, "reason": reason}))
+            await locked_send_text(json.dumps({"type": "clear_audio"}))
+        except Exception:
+            logger.exception("Failed to notify client of barge-in for turn %s", current_turn_id)
+
+        logger.info("Cancelled turn %s due to %s", current_turn_id, reason)
+
     def start_turn(current_audio: bytes):
-        """Bump turn id, cancel any in-flight task, launch process_turn."""
         nonlocal current_task, current_turn_id
         current_turn_id += 1
-        if current_task is not None and not current_task.done():
-            current_task.cancel()
         current_task = asyncio.create_task(
             process_turn(
                 websocket=websocket,
@@ -68,6 +96,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 turn_id=current_turn_id,
                 history=conversation_history,
                 cache=cache,
+                send_lock=send_lock,   # <-- pass it down
             )
         )
 
@@ -83,48 +112,49 @@ async def websocket_endpoint(websocket: WebSocket):
                 logger.info("Client disconnected (explicit disconnect message).")
                 break
 
-            if "bytes" in message:
-                chunk = message["bytes"]
-                chunk = resample_48k_to_16k(chunk)
-                is_speaking = vad_session.check_vad(chunk)
+            try:
+                if "bytes" in message:
+                    chunk = resample_48k_to_16k(message["bytes"])
+                    is_speaking = vad_session.check_vad(chunk)
+                    speech_started_this_chunk = is_speaking and not has_active_speech
 
-                # Edge-triggered barge-in: fire only on the transition into
-                # speech, not on every chunk while the user keeps talking.
-                speech_started_this_chunk = is_speaking and not has_active_speech
+                    if speech_started_this_chunk and current_task is not None and not current_task.done():
+                        await cancel_current_turn("backend barge-in")
 
-                if speech_started_this_chunk and current_task is not None and not current_task.done():
-                    current_task.cancel()
-                    logger.info("Cancelled turn %s due to backend barge-in", current_turn_id)
-                    await safe_send_text(
-                        websocket,
-                        json.dumps({"type": "interrupted", "turn_id": current_turn_id})
-                    )
+                    if is_speaking:
+                        if not has_active_speech:
+                            speech_started_at = time.time()
+                        has_active_speech = True
+                        last_speech_timestamp = time.time()
 
-                if is_speaking:
-                    has_active_speech = True
-                    last_speech_timestamp = time.time()
+                        if speech_started_at and (time.time() - speech_started_at) >= MAX_UTTERANCE_SEC:
+                            current_audio = vad_session.pop_utterance()
+                            vad_session.reset()
+                            has_active_speech = False
+                            last_speech_timestamp = None
+                            speech_started_at = None
+                            start_turn(current_audio)
 
-                    # Safety cap — force-finalize instead of dropping audio.
-                   
+                    elif has_active_speech and last_speech_timestamp:
+                        silence_duration = time.time() - last_speech_timestamp
+                        if silence_duration >= SILENCE_THRESHOLD_SEC:
+                            current_audio = vad_session.pop_utterance()
+                            vad_session.reset()
+                            has_active_speech = False
+                            last_speech_timestamp = None
+                            speech_started_at = None
+                            start_turn(current_audio)
 
-                elif has_active_speech and last_speech_timestamp:
-                    silence_duration = time.time() - last_speech_timestamp
+                elif "text" in message:
+                    logger.debug("Received text message: %s", message["text"])
 
-                    if silence_duration >= SILENCE_THRESHOLD_SEC:
-                        current_audio = vad_session.pop_utterance()
-                        vad_session.reset()  # clears Silero's internal RNN state too
-                        has_active_speech = False
-                        last_speech_timestamp = None
-                        start_turn(current_audio)
-
-            elif "text" in message:
-                # Handle client control messages (ping, end-call, mute, etc.)
-                # if/when your frontend sends any. No-op for now.
-                logger.debug("Received text message: %s", message["text"])
+            except Exception:
+                # THE KEY FIX: never let a single bad message/turn kill the
+                # whole connection loop. Log it, keep listening.
+                logger.exception("Error handling inbound message; continuing session")
 
     finally:
-        # Always clean up on disconnect/error so no task or VAD state leaks
-        # into the next connection or keeps running after the client left.
         if current_task is not None and not current_task.done():
             current_task.cancel()
+            await asyncio.gather(current_task, return_exceptions=True)
         vad_session.reset()

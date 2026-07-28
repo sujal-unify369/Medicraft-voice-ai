@@ -1,102 +1,177 @@
 import asyncio
-import json  
-from apps.helpers.sending_text_helper import safe_send_bytes, safe_send_text 
-
-import asyncio
 import json
+import logging
 
-async def tts_pipeline(sentence_queue, websocket, turn_id, client, TTS_MODEL):
+from apps.helpers.sending_text_helper import safe_send_bytes, safe_send_text
+
+logger = logging.getLogger("voice_pipeline-tts.py")
+
+
+async def tts_pipeline(sentence_queue, websocket, turn_id, client, TTS_MODEL, send_lock: asyncio.Lock):
     """
-    Synthesizes sentences ahead-of-time concurrently while guaranteeing 
+    Synthesizes sentences ahead-of-time concurrently while guaranteeing
     strict in-order streaming delivery of raw PCM bytes to the client.
+
+    send_lock is the same lock shared by the whole websocket connection
+    (main receive loop + process_turn + this pipeline) so writes to the
+    socket never interleave — concurrent writes to a Starlette WebSocket
+    are not safe and were previously causing intermittent send errors
+    that killed the whole connection loop, especially during barge-in.
     """
+    logger.info("Entering TTS pipeline (turn_id=%s)", turn_id)
     tasks: dict[int, asyncio.Task] = {}
     chunk_queues: dict[int, asyncio.Queue] = {}
     idx = 0
     next_to_send = 0
     done_producing = False
-    
+
     # Cap concurrency: Generate max 2 sentences ahead to protect memory/rate limits
     concurrency_limit = asyncio.Semaphore(2)
+
+    async def send_text(payload: str):
+        async with send_lock:
+            await safe_send_text(websocket, payload)
+
+    async def send_bytes(payload: bytes):
+        async with send_lock:
+            await safe_send_bytes(websocket, payload)
 
     async def synth(text: str, chunk_queue: asyncio.Queue):
         async with concurrency_limit:
             try:
-                # FIX 1: Use "pcm" (raw PCM 16-bit mono) instead of "wav". 
-                # This eliminates repetitive WAV headers that cause audio pops on iOS.
-                async with client.audio.speech.with_streaming_response.create(
-                    model=TTS_MODEL,
-                    input=text,
-                    voice="af_heart",
-                    response_format="pcm", # Raw PCM chunks
-                ) as response:
-                    async for audio_chunk in response.iter_bytes(chunk_size=1024):
-                        await chunk_queue.put(audio_chunk)
-            except Exception as e:
-                print(f"[TTS synth error] {e}")
+                logger.debug("Starting TTS synthesis: %r", text)
+                await asyncio.wait_for(_do_synth(text, chunk_queue), timeout=12.0)
+
+            except asyncio.CancelledError:
+                logger.info("TTS synthesis cancelled")
+                raise
+
+            except asyncio.TimeoutError:
+                logger.error("TTS synthesis for %r exceeded overall 12s deadline — aborting", text)
+
+            except Exception:
+                logger.exception("TTS synthesis failed")
+
             finally:
-                await chunk_queue.put(None)  # Sentinel: sentence complete
+                await chunk_queue.put(None)
+
+
+    async def _do_synth(text: str, chunk_queue: asyncio.Queue):
+        """The actual connect+stream work, now covered by one outer deadline
+        in synth() instead of only guarding the byte-iteration phase."""
+        async with client.audio.speech.with_streaming_response.create(
+            model=TTS_MODEL,
+            input=text,
+            voice="af_heart",
+            response_format="pcm",
+        ) as response:
+            logger.debug("Streaming voice started")
+            byte_iter = response.iter_bytes(chunk_size=1024)
+            CHUNK_TIMEOUT_S = 8.0
+            while True:
+                try:
+                    audio_chunk = await asyncio.wait_for(
+                        byte_iter.__anext__(), timeout=CHUNK_TIMEOUT_S
+                    )
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    logger.error(
+                        "TTS provider stalled >%.0fs mid-stream for %r — aborting sentence",
+                        CHUNK_TIMEOUT_S, text
+                    )
+                    break
+
+                await chunk_queue.put(audio_chunk)
 
     async def dispatch_sentences():
         nonlocal idx, done_producing
-        while True:
-            sentence = await sentence_queue.get()
-            if sentence is None:
-                done_producing = True
-                break
-            
-            # Skip empty whitespace strings
-            if not sentence.strip():
-                continue
+        try:
+            while True:
+                sentence = await sentence_queue.get()
 
-            cq = asyncio.Queue()
-            chunk_queues[idx] = cq
-            tasks[idx] = asyncio.create_task(synth(sentence, cq))
-            idx += 1
+                if sentence is None:
+                    break
+
+                if not sentence.strip():
+                    continue
+
+                cq = asyncio.Queue()
+                chunk_queues[idx] = cq
+                tasks[idx] = asyncio.create_task(synth(sentence, cq))
+                logger.debug("Dispatched sentence idx=%d", idx)
+                idx += 1
+
+        except asyncio.CancelledError:
+            logger.info("Sentence dispatcher cancelled")
+            raise
+
+        except Exception:
+            logger.exception("Sentence dispatcher failed")
+
+        finally:
+            done_producing = True
 
     dispatcher = asyncio.create_task(dispatch_sentences())
 
     try:
         # Loop until producer is done AND all sentences are sent
         while not (done_producing and next_to_send >= idx):
-            # Wait until the next in-order sentence queue is created
             if next_to_send not in chunk_queues:
-                await asyncio.sleep(0.005) # 5ms polling pause
+                await asyncio.sleep(0.005)  # 5ms polling pause
                 continue
 
             cq = chunk_queues[next_to_send]
             first_chunk = True
-            
+
             try:
                 while True:
                     chunk = await cq.get()
                     if chunk is None:
-                        break # Sentinel reached
-                    
+                        break  # Sentinel reached
+
                     if first_chunk:
-                        # Send metadata frame on the start of a turn/sentence
-                        await safe_send_text(
-                            websocket, 
+                        await send_text(
                             json.dumps({"type": "audio_meta", "turn_id": turn_id, "format": "pcm_16000_mono"})
                         )
                         first_chunk = False
-                        
-                    # Stream raw PCM audio directly over WebSocket
-                    await safe_send_bytes(websocket, chunk)
-                    
-            except Exception as e:
-                print(f"[TTS send error] {e}")
-                await safe_send_text(
-                    websocket, 
-                    json.dumps({"type": "error", "text": "Audio streaming failed"})
-                )
+
+                    await send_bytes(chunk)
+
+            except asyncio.CancelledError:
+                raise
+
+            except Exception:
+                logger.exception("TTS send error for sentence idx=%d", next_to_send)
+                try:
+                    await send_text(
+                        json.dumps({"type": "error", "text": "Audio streaming failed"})
+                    )
+                except Exception:
+                    logger.exception("Failed to notify client of streaming error")
+
+                # NOTE: deliberately NOT cancelling the synth task here.
+                # Cancelling mid-stream can hang tearing down the in-flight
+                # HTTP connection, which holds the concurrency semaphore open
+                # and stalls every subsequent sentence. Let it finish naturally
+                # in the background; its chunk_queue is simply abandoned.
+
             finally:
                 chunk_queues.pop(next_to_send, None)
                 tasks.pop(next_to_send, None)
                 next_to_send += 1
 
     finally:
-        # Cleanup tasks on cancellation / completion
+        logger.info("Cleaning up TTS pipeline (turn_id=%s)", turn_id)
+
         dispatcher.cancel()
+        await asyncio.gather(dispatcher, return_exceptions=True)
+
         for t in tasks.values():
-            t.cancel()
+            if not t.done():
+                t.cancel()
+
+        if tasks:
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+        logger.info("TTS pipeline cleanup complete (turn_id=%s)", turn_id)

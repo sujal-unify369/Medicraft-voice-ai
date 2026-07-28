@@ -15,5 +15,9 @@ client = AsyncOpenAI(
     api_key=OPENROUTER_API_KEY,
 )
 
+voice_client = AsyncOpenAI(
+    base_url="https://openrouter.ai/api/v1",
+    api_key=OPENROUTER_API_KEY
+)
 # ── Groq client (used for STT & extraction) ────────────────────
 groq_client = AsyncGroq(api_key=GROQ_API_KEY)
