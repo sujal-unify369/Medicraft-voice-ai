@@ -183,4 +183,7 @@ async def process_turn(
         if tts_task is not None and not tts_task.done():
             tts_task.cancel()
         if tts_task is not None:
-            await asyncio.gather(tts_task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(tts_task, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                logger.error("tts_task for turn %s did not finish cancelling within 5s — abandoning", turn_id)

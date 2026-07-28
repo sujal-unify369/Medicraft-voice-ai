@@ -63,20 +63,29 @@ async def websocket_endpoint(websocket: WebSocket):
             await safe_send_text(websocket, payload)
 
     async def cancel_current_turn(reason: str):
+        """Mark the turn dead and notify the client IMMEDIATELY, then hand off
+        teardown to a background task so the main receive loop is NEVER blocked
+        waiting on it. The loop must always be free to listen for the next chunk."""
         nonlocal current_task
         if current_task is None or current_task.done():
             return
+
         task_to_cancel = current_task
-        task_to_cancel.cancel()
+        current_task = None                     # free the slot right away
+        # turn_state["active_turn_id"] = -1       # any in-flight sender now drops its chunks
+
         try:
-            # Wait for it to actually finish tearing down FIRST — this
-            # guarantees its in-flight send (if any) is done before we
-            # send interrupted/clear_audio, so nothing races on the socket.
-            await task_to_cancel
-        except asyncio.CancelledError:
-            pass
+            await locked_send_text(json.dumps({"type": "interrupted", "turn_id": current_turn_id, "reason": reason}))
+            await locked_send_text(json.dumps({"type": "clear_audio"}))
         except Exception:
-            logger.exception("Error while awaiting cancelled turn %s", current_turn_id)
+            logger.exception("Failed to notify client of barge-in for turn %s", current_turn_id)
+
+        task_to_cancel.cancel()
+        # Do NOT await this inline. Let it clean up in the background, bounded
+        # by a timeout, so a stuck HTTP teardown can never freeze the session.
+        asyncio.create_task(_reap_cancelled_turn(task_to_cancel, current_turn_id))
+
+        logger.info("Signalled cancel for turn %s (%s) — teardown continues in background", current_turn_id, reason)
 
         try:
             await locked_send_text(json.dumps({"type": "interrupted", "turn_id": current_turn_id, "reason": reason}))
@@ -85,6 +94,15 @@ async def websocket_endpoint(websocket: WebSocket):
             logger.exception("Failed to notify client of barge-in for turn %s", current_turn_id)
 
         logger.info("Cancelled turn %s due to %s", current_turn_id, reason)
+    async def _reap_cancelled_turn(task: asyncio.Task, turn_id: int):
+        try:
+            await asyncio.wait_for(task, timeout=5.0)
+        except asyncio.CancelledError:
+            pass
+        except asyncio.TimeoutError:
+            logger.error("Turn %s cleanup did not finish within 5s — abandoning it (possible stuck HTTP teardown)", turn_id)
+        except Exception:
+            logger.exception("Error while reaping cancelled turn %s", turn_id)
 
     def start_turn(current_audio: bytes):
         nonlocal current_task, current_turn_id

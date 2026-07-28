@@ -172,6 +172,16 @@ async def tts_pipeline(sentence_queue, websocket, turn_id, client, TTS_MODEL, se
                 t.cancel()
 
         if tasks:
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks.values(), return_exceptions=True),
+                    timeout=4.0,
+                )
+            except asyncio.TimeoutError:
+                logger.error(
+                    "TTS synth task(s) did not finish cancelling within 4s "
+                    "(turn_id=%s) — abandoning; likely a stuck HTTP teardown",
+                    turn_id,
+                )
 
         logger.info("TTS pipeline cleanup complete (turn_id=%s)", turn_id)
