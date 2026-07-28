@@ -174,16 +174,23 @@
 
         processor.onaudioprocess = (e) => {
           if (ws.readyState !== WebSocket.OPEN) return;
-
           const inputData = e.inputBuffer.getChannelData(0);
 
-          // Convert 32-bit Float PCM to 16-bit Int PCM (16kHz)
+          // crude RMS energy check — fires alongside server VAD, whichever
+          // detects speech first wins. Cheap insurance against VAD flicker
+          // during AI playback.
+          let sumSquares = 0;
+          for (let i = 0; i < inputData.length; i++) sumSquares += inputData[i] * inputData[i];
+          const rms = Math.sqrt(sumSquares / inputData.length);
+          if (rms > 0.04) {  // tune this against your mic/room's noise floor
+            ws.send(JSON.stringify({ type: "client_speech_hint" }));
+          }
+
           const pcm16 = new Int16Array(inputData.length);
           for (let i = 0; i < inputData.length; i++) {
             let s = Math.max(-1, Math.min(1, inputData[i]));
             pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
           }
-
           ws.send(pcm16.buffer);
         };
 

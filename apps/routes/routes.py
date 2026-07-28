@@ -128,7 +128,6 @@ async def websocket_endpoint(websocket: WebSocket):
                     chunk = resample_48k_to_16k(message["bytes"])
                     is_speaking = vad_session.check_vad(chunk)
                     speech_started_this_chunk = is_speaking and not has_active_speech
-
                     if speech_started_this_chunk and current_task is not None and not current_task.done():
                         await cancel_current_turn("backend barge-in")
 
