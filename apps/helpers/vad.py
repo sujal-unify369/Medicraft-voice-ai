@@ -30,7 +30,7 @@ class VADSession:
 
         self.vad_iterator = VADIterator(
             model=model,
-            threshold=0.35,
+            threshold=0.8,
             sampling_rate=sample_rate,
             min_silence_duration_ms=600,
             speech_pad_ms=250,

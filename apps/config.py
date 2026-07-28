@@ -20,6 +20,7 @@ DATABASE_URL = os.getenv("POSTGRE_URL")
 # ── API Keys ────────────────────────────────────────────────────
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
 
 # Optional shared-secret for the websocket route.
 # Set WS_AUTH_TOKEN in your .env if you want to require clients

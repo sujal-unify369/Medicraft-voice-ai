@@ -20,7 +20,7 @@ from apps.config import (
     TTT_MODEL,
     TTS_MODEL,
 )
-from apps.services import client, groq_client, voice_client
+from apps.services import client, groq_client, voice_client,elevenlabs_client
 from apps.infrastructure import add_data_to_db
 from apps.helpers import safe_send_text, generate_summary, extract_text, pcm_to_wav_bytes, tts_pipeline
 from apps.prompts import SYSTEM_PROMPT
@@ -39,6 +39,7 @@ async def process_turn(
     history: list,
     cache: dict,
     send_lock: asyncio.Lock,
+    turn_state
 ):
     """
     Runs STT -> LLM -> TTS for a single user turn as a cancellable background
@@ -52,6 +53,8 @@ async def process_turn(
     """
 
     async def send_text(payload: str):
+        if turn_state["active_turn_id"] != turn_id:
+            return  # this turn is stale — don't even bother sending
         async with send_lock:
             await safe_send_text(websocket, payload)
 
@@ -116,7 +119,7 @@ async def process_turn(
         tts_queue: asyncio.Queue = asyncio.Queue()
         logger.info("Entering into TTS pipeline")
         tts_task = asyncio.create_task(
-            tts_pipeline(tts_queue, websocket, turn_id, voice_client, TTS_MODEL, send_lock)
+            tts_pipeline(tts_queue, websocket, turn_id, voice_client, TTS_MODEL, send_lock,turn_state)
         )
 
         ai_text_reply = ""

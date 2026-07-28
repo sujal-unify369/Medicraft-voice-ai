@@ -7,7 +7,7 @@ from apps.helpers.sending_text_helper import safe_send_bytes, safe_send_text
 logger = logging.getLogger("voice_pipeline-tts.py")
 
 
-async def tts_pipeline(sentence_queue, websocket, turn_id, client, TTS_MODEL, send_lock: asyncio.Lock):
+async def tts_pipeline(sentence_queue, websocket, turn_id, client, TTS_MODEL, send_lock: asyncio.Lock, turn_state: dict):
     """
     Synthesizes sentences ahead-of-time concurrently while guaranteeing
     strict in-order streaming delivery of raw PCM bytes to the client.
@@ -29,10 +29,14 @@ async def tts_pipeline(sentence_queue, websocket, turn_id, client, TTS_MODEL, se
     concurrency_limit = asyncio.Semaphore(2)
 
     async def send_text(payload: str):
+        if turn_state["active_turn_id"] != turn_id:
+            return
         async with send_lock:
             await safe_send_text(websocket, payload)
 
     async def send_bytes(payload: bytes):
+        if turn_state["active_turn_id"] != turn_id:
+            return
         async with send_lock:
             await safe_send_bytes(websocket, payload)
 

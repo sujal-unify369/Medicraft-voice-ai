@@ -4,10 +4,10 @@
   <meta charset="UTF-8">
   <title>Voice Assistant</title>
   <style>
-    body { font-family: sans-serif; max-width: 600px; margin: 40px auto; padding: 0 20px; }
-    .box { border: 1px solid #ccc; border-radius: 8px; padding: 16px; margin-top: 12px; min-height: 80px; white-space: pre-wrap; }
-    button { padding: 12px 24px; font-size: 16px; cursor: pointer; background: #222; color: #fff; border: none; border-radius: 6px; }
-    .status { font-size: 14px; color: #666; margin-top: 12px; }
+    body { font-family: sans-serif; max-width: 600px; margin: 40px auto; padding: 0 20px; background-color: #c2b9b9;}
+    .box { border: 1px solid #ffffff; border-radius: 8px; padding: 16px; margin-top: 12px; min-height: 80px; white-space: pre-wrap; }
+    button { padding: 12px 24px; font-size: 16px; cursor: pointer; background: #820707; color: #fff; border: none; border-radius: 6px; }
+    .status { font-size: 14px; color: #f0eded; margin-top: 12px; }
   </style>
 </head>
 <body>
@@ -42,6 +42,8 @@
     /**
      * Schedules raw float32 PCM audio data to play sequentially without gaps.
      */
+    let activeTurnId = null;
+    let interruptedTurnId = null;
     function playAudioChunk(float32Array, sampleRate = 24000) { // Adjust to match your backend TTS sample rate
       if (!playbackContext) return;
 
@@ -119,47 +121,41 @@
         };
 
         ws.onmessage = (event) => {
-          // A. Low-latency handling of incoming binary TTS chunks
           if (event.data instanceof ArrayBuffer) {
+            if (activeTurnId !== null && activeTurnId === interruptedTurnId) {
+              return; // drop stray bytes belonging to an interrupted turn
+            }
             const int16Data = new Int16Array(event.data);
             const float32Data = new Float32Array(int16Data.length);
-
-            // Normalize Int16 PCM back into Float32 for Web Audio API
-            for (let i = 0; i < int16Data.length; i++) {
-              float32Data[i] = int16Data[i] / 32768.0;
-            }
-
-            playAudioChunk(float32Data, 24000); // <-- match your backend TTS sample rate
+            for (let i = 0; i < int16Data.length; i++) float32Data[i] = int16Data[i] / 32768.0;
+            playAudioChunk(float32Data, 24000);
             return;
           }
 
           // B. Handle text messages / JSON structures
-          try {
-            const data = JSON.parse(event.data);
-
-            if (data.type === 'transcription') {
-              transcriptionBox.innerText = data.text;
-              aiReplyBox.innerText = "";
-            } else if (data.type === 'response_chunk') {
-              if (aiReplyBox.innerHTML.includes('Waiting for response...')) {
+         try {
+              const data = JSON.parse(event.data);
+              if (data.type === 'audio_meta') {
+                activeTurnId = data.turn_id;
+              } else if (data.type === 'transcription') {
+                transcriptionBox.innerText = data.text;
                 aiReplyBox.innerText = "";
+              } else if (data.type === 'response_chunk') {
+                if (aiReplyBox.innerHTML.includes('Waiting for response...')) aiReplyBox.innerText = "";
+                aiReplyBox.innerText += data.text;
+              } else if (data.type === 'interrupted') {
+                interruptedTurnId = data.turn_id;
+                stopAllPlayback();
+                statusDiv.innerText = "Interrupted - listening...";
+              } else if (data.type === 'clear_audio') {
+                stopAllPlayback();
+              } else if (data.type === 'error') {
+                statusDiv.innerText = "Error: " + data.text;
               }
-              aiReplyBox.innerText += data.text;
-            } else if (data.type === 'response') {
-              aiReplyBox.innerText = data.text;
-            } else if (data.type === 'interrupted' || data.type === 'clear_audio') {
-              // Backend sends both "interrupted" and "clear_audio" on barge-in —
-              // either one triggers an instant stop.
-              stopAllPlayback();
-              statusDiv.innerText = "Interrupted - listening...";
-            } else if (data.type === 'error') {
-              statusDiv.innerText = "Error: " + data.text;
+            } catch (e) {
+              console.warn("Failed to parse text message:", event.data);
             }
-          } catch (e) {
-            console.warn("Failed to parse text message:", event.data);
-          }
-        };
-
+          };
         // 2. Request mic access (Echo cancellation is mandatory for Barge-In!)
         const mediaStream = await navigator.mediaDevices.getUserMedia({
           audio: {
