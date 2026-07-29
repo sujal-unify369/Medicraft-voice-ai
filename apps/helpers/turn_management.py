@@ -1,7 +1,8 @@
 import asyncio
 import json
 import logging
-from apps.helpers import safe_send_text
+from apps.helpers import safe_send_text 
+from apps.workflows import process_turn
 
 logger = logging.getLogger(__name__)
 
@@ -14,14 +15,12 @@ class TurnManager:
         cache,
         send_lock,
         turn_state,
-        process_turn,
     ):
         self.websocket = websocket
         self.history = history
         self.cache = cache
         self.send_lock = send_lock
         self.turn_state = turn_state
-        self.process_turn = process_turn
 
         self.current_task = None
         self.current_turn_id = 0
@@ -110,7 +109,7 @@ class TurnManager:
         self.turn_state["active_turn_id"] = self.current_turn_id
 
         self.current_task = asyncio.create_task(
-            self.process_turn(
+                process_turn(
                 websocket=self.websocket,
                 current_audio=current_audio,
                 turn_id=self.current_turn_id,

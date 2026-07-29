@@ -14,8 +14,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import HTMLResponse
 
 from apps.config import WS_AUTH_TOKEN
-from apps.helpers import safe_send_text,VADSession,resample_48k_to_16k
-from apps.workflows import process_turn
+from apps.helpers import resample_48k_to_16k,VADSession,TurnManager
 
 logger = logging.getLogger("voice_pipeline")
 router = APIRouter(tags=["Voice AI"])
@@ -57,65 +56,78 @@ async def websocket_endpoint(websocket: WebSocket):
     last_speech_timestamp = None
     speech_started_at = None
     has_active_speech = False
+    turn_state = {"active_turn_id": 0}
 
-    async def locked_send_text(payload: str):
-        async with send_lock:
-            await safe_send_text(websocket, payload)
+    # async def locked_send_text(payload: str):
+    #     async with send_lock:
+    #         await safe_send_text(websocket, payload)
 
        # Single shared mutable dict — the one source of truth for "which turn
     # is currently allowed to send audio." Checked by every sender in
     # tts_pipeline before it puts a single byte on the wire.
-    turn_state = {"active_turn_id": 0}
 
-    async def cancel_current_turn(reason: str):
-        nonlocal current_task
-        if current_task is None or current_task.done():
-            return
+    # async def cancel_current_turn(reason: str):
+    #     nonlocal current_task
+    #     if current_task is None or current_task.done():
+    #         return
 
-        task_to_cancel = current_task
-        current_task = None
+    #     task_to_cancel = current_task
+    #     current_task = None
 
-        # Mark stale FIRST, before anything else. From this microsecond on,
-        # every send_bytes/send_text call in the old tts_pipeline instance
-        # will see this and silently no-op, regardless of how long actual
-        # task cancellation takes to propagate.
-        turn_state["active_turn_id"] = -1
+    #     # Mark stale FIRST, before anything else. From this microsecond on,
+    #     # every send_bytes/send_text call in the old tts_pipeline instance
+    #     # will see this and silently no-op, regardless of how long actual
+    #     # task cancellation takes to propagate.
+    #     turn_state["active_turn_id"] = -1
 
-        try:
-            await locked_send_text(json.dumps({"type": "interrupted", "turn_id": current_turn_id, "reason": reason}))
-            await locked_send_text(json.dumps({"type": "clear_audio"}))
-        except Exception:
-            logger.exception("Failed to notify client of barge-in for turn %s", current_turn_id)
+    #     try:
+    #         await locked_send_text(json.dumps({"type": "interrupted", "turn_id": current_turn_id, "reason": reason}))
+    #         await locked_send_text(json.dumps({"type": "clear_audio"}))
+    #     except Exception:
+    #         logger.exception("Failed to notify client of barge-in for turn %s", current_turn_id)
 
-        task_to_cancel.cancel()
-        asyncio.create_task(_reap_cancelled_turn(task_to_cancel, current_turn_id))
-        logger.info("Signalled cancel for turn %s (%s) — teardown continues in background", current_turn_id, reason)
+    #     task_to_cancel.cancel()
+    #     asyncio.create_task(_reap_cancelled_turn(task_to_cancel, current_turn_id))
+    #     logger.info("Signalled cancel for turn %s (%s) — teardown continues in background", current_turn_id, reason)
 
-    async def _reap_cancelled_turn(task: asyncio.Task, turn_id: int):
-        try:
-            await asyncio.wait_for(task, timeout=5.0)
-        except asyncio.CancelledError:
-            pass
-        except asyncio.TimeoutError:
-            logger.error("Turn %s cleanup did not finish within 5s — abandoning it (possible stuck HTTP teardown)", turn_id)
-        except Exception:
-            logger.exception("Error while reaping cancelled turn %s", turn_id)
+    # async def _reap_cancelled_turn(task: asyncio.Task, turn_id: int):
+    #     try:
+    #         await asyncio.wait_for(task, timeout=5.0)
+    #     except asyncio.CancelledError:
+    #         pass
+    #     except asyncio.TimeoutError:
+    #         logger.error("Turn %s cleanup did not finish within 5s — abandoning it (possible stuck HTTP teardown)", turn_id)
+    #     except Exception:
+    #         logger.exception("Error while reaping cancelled turn %s", turn_id)
 
-    def start_turn(current_audio: bytes):
-        nonlocal current_task, current_turn_id
-        current_turn_id += 1
-        turn_state["active_turn_id"] = current_turn_id   # this turn is now the only one allowed to send
-        current_task = asyncio.create_task(
-            process_turn(
-                websocket=websocket,
-                current_audio=current_audio,
-                turn_id=current_turn_id,
-                history=conversation_history,
-                cache=cache,
-                send_lock=send_lock,
-                turn_state=turn_state,   # <-- pass it down
-            )
-        )
+    # def start_turn(current_audio: bytes):
+    #     nonlocal current_task, current_turn_id
+    #     current_turn_id += 1
+    #     turn_state["active_turn_id"] = current_turn_id   # this turn is now the only one allowed to send
+    #     current_task = asyncio.create_task(
+    #         process_turn(
+    #             websocket=websocket,
+    #             current_audio=current_audio,
+    #             turn_id=current_turn_id,
+    #             history=conversation_history,
+    #             cache=cache,
+    #             send_lock=send_lock,
+    #             turn_state=turn_state,   # <-- pass it down
+    #         )
+    #     )
+
+
+
+    #-----------------------------------------
+    # making object of turn session here
+    #-----------------------------------------
+    turn_session = TurnManager(
+        websocket,
+        conversation_history,
+        cache,
+        send_lock,
+        turn_state,
+    )
     try:
         while True:
             try:
@@ -135,14 +147,14 @@ async def websocket_endpoint(websocket: WebSocket):
                     speech_started_this_chunk = is_speaking and not has_active_speech
                     if speech_started_this_chunk:
                         if current_task is not None and not current_task.done():
-                            await cancel_current_turn("backend barge-in")
+                            await turn_session.cancel_current_turn("backend barge-in")
                         else:
                             # No live task to cancel, but the client's audio player may still
                             # be working through a backlog of already-sent, already-scheduled
                             # chunks from the turn that just finished on the backend. Tell it
                             # to stop regardless — this is a no-op if nothing's playing.
                             try:
-                                await locked_send_text(json.dumps({"type": "clear_audio"}))
+                                await turn_session.locked_send_text(json.dumps({"type": "clear_audio"}))
                             except Exception:
                                 logger.exception("Failed to send trailing clear_audio on speech onset")
                     if is_speaking:
@@ -157,7 +169,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             has_active_speech = False
                             last_speech_timestamp = None
                             speech_started_at = None
-                            start_turn(current_audio)
+                            turn_session.start_turn(current_audio)
 
                     elif has_active_speech and last_speech_timestamp:
                         silence_duration = time.time() - last_speech_timestamp
@@ -167,17 +179,17 @@ async def websocket_endpoint(websocket: WebSocket):
                             has_active_speech = False
                             last_speech_timestamp = None
                             speech_started_at = None
-                            start_turn(current_audio)
+                            turn_session.start_turn(current_audio)
 
                 elif "text" in message:
                     try:
                         data = json.loads(message["text"])
                         if data.get("type") == "client_speech_hint":
                             if current_task is not None and not current_task.done():
-                                await cancel_current_turn("client amplitude hint")
+                                await turn_session.cancel_current_turn("client amplitude hint")
                             else:
                                 try:
-                                    await locked_send_text(json.dumps({"type": "clear_audio"}))
+                                    await turn_session.locked_send_text(json.dumps({"type": "clear_audio"}))
                                 except Exception:
                                     logger.exception("Failed to send trailing clear_audio on client hint")
                     except Exception:
