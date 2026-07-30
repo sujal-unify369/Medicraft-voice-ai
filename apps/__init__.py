@@ -1,6 +1,10 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from apps.routes import router
+from apps.config import TELNYX_API_KEY
+import httpx
+import json
+
 
 def create_app() -> FastAPI:
     app = FastAPI(
@@ -8,7 +12,7 @@ def create_app() -> FastAPI:
         description="Voice AI-enabled conversation and data extraction system",
         version="1.0.0",
     )
-    
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -16,7 +20,6 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    
     app.include_router(router)
-    
+
     return app

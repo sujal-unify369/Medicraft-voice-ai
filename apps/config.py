@@ -32,7 +32,8 @@ STT_MODEL = os.getenv("STT_MODEL")
 TTT_MODEL = os.getenv("TTT_MODEL")
 TTS_MODEL = os.getenv("TTS_MODEL")
 SUMMARY_MODEL = os.getenv("SUMMARY_MODEL")
-EXTRACTION_MODEL = os.getenv("EXTRACTION_MODEL")
+EXTRACTION_MODEL = os.getenv("EXTRACTION_MODEL") 
+TELNYX_API_KEY = os.getenv("TELNYX_API_KEY")
 
 # ── Constants ───────────────────────────────────────────────────
 # Max audio chunk size: 10 MB (enforced in the receive loop)

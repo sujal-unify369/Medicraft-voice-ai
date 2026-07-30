@@ -141,6 +141,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 break
 
             try:
+                # heart of barge-in and main program.
                 if "bytes" in message:
                     chunk = resample_48k_to_16k(message["bytes"])
                     is_speaking = vad_session.check_vad(chunk)
