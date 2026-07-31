@@ -32,7 +32,17 @@ class VADSession:
             model=model,
             threshold=0.8,
             sampling_rate=sample_rate,
-            min_silence_duration_ms=600,
+            # This is the REAL floor on "how long after the user stops
+            # talking before we start responding" — is_currently_speaking
+            # only flips False once Silero internally confirms this much
+            # silence, and routes.py's SILENCE_THRESHOLD_SEC check only
+            # ever runs afterward (so it can't reduce latency below this).
+            # 600ms was conservative; 300-350ms is still enough to avoid
+            # cutting off short pauses mid-sentence in practice, since
+            # `check_vad`'s "resume if it was just a flicker" logic below
+            # will reattach a fresh speech burst to the same utterance
+            # buffer if it comes back quickly.
+            min_silence_duration_ms=320,
             speech_pad_ms=250,
         )
 

@@ -51,7 +51,7 @@ async def websocket_endpoint(websocket: WebSocket):
     current_task: asyncio.Task | None = None
     current_turn_id: int = 0
 
-    SILENCE_THRESHOLD_SEC = 0.7
+    SILENCE_THRESHOLD_SEC = 0.5
     MAX_UTTERANCE_SEC = 20.0
     last_speech_timestamp = None
     speech_started_at = None
@@ -143,8 +143,15 @@ async def websocket_endpoint(websocket: WebSocket):
             try:
                 # heart of barge-in and main program.
                 if "bytes" in message:
-                    chunk = resample_48k_to_16k(message["bytes"])
-                    is_speaking = vad_session.check_vad(chunk)
+                    # Both of these do real CPU work (numpy/scipy resampling,
+                    # a torch forward pass). Running them inline blocks the
+                    # single event loop, which delays *everything* else on
+                    # this connection — including TTS bytes already queued
+                    # to go out and the next websocket.receive(). Push them
+                    # to the default thread pool so the loop stays free.
+                    loop = asyncio.get_running_loop()
+                    chunk = await loop.run_in_executor(None, resample_48k_to_16k, message["bytes"])
+                    is_speaking = await loop.run_in_executor(None, vad_session.check_vad, chunk)
                     speech_started_this_chunk = is_speaking and not has_active_speech
                     if speech_started_this_chunk:
                         if current_task is not None and not current_task.done():

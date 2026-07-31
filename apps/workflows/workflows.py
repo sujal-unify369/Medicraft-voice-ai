@@ -30,6 +30,13 @@ logger = logging.getLogger("voice_pipeline-workflow.py")
 SENTENCE_END_RE = re.compile(r"[.!?]+[\s\n]|\n+")
 FIRST_CHUNK_RE = re.compile(r"[.!?,]+[\s\n]|\n+")
 
+# Waiting for punctuation before the very first TTS chunk can cost several
+# hundred ms if the model's opening clause is long (e.g. "Hi John, thanks
+# for calling in today regarding your CPAP balance,..."). For the first
+# chunk only, we also cut on a word-count fallback so audio starts as soon
+# as there's enough text to sound natural, regardless of punctuation.
+FIRST_CHUNK_MIN_WORDS = 4
+
 
 # ── Full turn pipeline: STT → LLM → TTS ────────────────────────
 async def process_turn(
@@ -138,16 +145,31 @@ async def process_turn(
             while True:
                 pattern = FIRST_CHUNK_RE if not first_chunk_sent else SENTENCE_END_RE
                 match = pattern.search(buffer)
-                if not match:
-                    break
-                boundary = match.end()
-                sentence, buffer = buffer[:boundary].strip(), buffer[boundary:]
-                if sentence:
-                    await tts_queue.put(sentence)
-                    first_chunk_sent = True
-                # NOTE: no mid-loop flush of leftover buffer here — that was
-                # the bug causing duplicated/overlapping TTS fragments.
-                # The remainder is only flushed once, after the stream ends.
+
+                if match:
+                    boundary = match.end()
+                    sentence, buffer = buffer[:boundary].strip(), buffer[boundary:]
+                    if sentence:
+                        await tts_queue.put(sentence)
+                        first_chunk_sent = True
+                    # NOTE: no mid-loop flush of leftover buffer here — that
+                    # was the bug causing duplicated/overlapping TTS
+                    # fragments. The remainder (for later chunks) is only
+                    # flushed once, after the stream ends.
+                    continue
+
+                # No punctuation yet. For the first chunk only, don't keep
+                # waiting on it — if we already have a few words, ship them
+                # so audio starts immediately instead of stalling on the
+                # model's first clause.
+                if not first_chunk_sent and len(buffer.split()) >= FIRST_CHUNK_MIN_WORDS:
+                    sentence, buffer = buffer.strip(), ""
+                    if sentence:
+                        await tts_queue.put(sentence)
+                        first_chunk_sent = True
+                    continue
+
+                break
 
         # LLM stream is fully done — flush whatever partial text never
         # ended on punctuation.
