@@ -3,6 +3,7 @@ import json
 import logging
 
 from apps.helpers.sending_text_helper import safe_send_bytes, safe_send_text
+from apps.services import voice_client
 
 logger = logging.getLogger("voice_pipeline-tts.py")
 
@@ -25,6 +26,9 @@ async def tts_pipeline(sentence_queue, websocket, turn_id, client, TTS_MODEL, se
     next_to_send = 0
     done_producing = False
 
+    # Event-based waiting instead of polling
+    new_sentence_event = asyncio.Event()
+
     # Cap concurrency: Generate max 2 sentences ahead to protect memory/rate limits
     concurrency_limit = asyncio.Semaphore(2)
 
@@ -44,14 +48,15 @@ async def tts_pipeline(sentence_queue, websocket, turn_id, client, TTS_MODEL, se
         async with concurrency_limit:
             try:
                 logger.debug("Starting TTS synthesis: %r", text)
-                await asyncio.wait_for(_do_synth(text, chunk_queue), timeout=12.0)
+                # Increased timeout to accommodate retries (3+6+12=21s max)
+                await asyncio.wait_for(_do_synth(text, chunk_queue), timeout=25.0)
 
             except asyncio.CancelledError:
                 logger.info("TTS synthesis cancelled")
                 raise
 
             except asyncio.TimeoutError:
-                logger.error("TTS synthesis for %r exceeded overall 12s deadline — aborting", text)
+                logger.error("TTS synthesis for %r exceeded overall 25s deadline — aborting", text)
 
             except Exception:
                 logger.exception("TTS synthesis failed")
@@ -59,34 +64,58 @@ async def tts_pipeline(sentence_queue, websocket, turn_id, client, TTS_MODEL, se
             finally:
                 await chunk_queue.put(None)
 
-
     async def _do_synth(text: str, chunk_queue: asyncio.Queue):
-        """The actual connect+stream work, now covered by one outer deadline
-        in synth() instead of only guarding the byte-iteration phase."""
-        async with client.audio.speech.with_streaming_response.create(
+        """The actual connect+stream work with retry logic for slow chunks."""
+        async with voice_client.audio.speech.with_streaming_response.create(
             model=TTS_MODEL,
             input=text,
             voice="af_heart",
             response_format="pcm",
         ) as response:
             logger.debug("Streaming voice started")
-            byte_iter = response.iter_bytes(chunk_size=1024)
-            CHUNK_TIMEOUT_S = 8.0
+            byte_iter = response.iter_bytes(chunk_size=4096)  # Increased from 1024
+            CHUNK_TIMEOUT_S = 3.0  # Base timeout
+            MAX_RETRIES = 3
+
             while True:
-                try:
-                    audio_chunk = await asyncio.wait_for(
-                        byte_iter.__anext__(), timeout=CHUNK_TIMEOUT_S
-                    )
-                except StopAsyncIteration:
-                    break
-                except asyncio.TimeoutError:
-                    logger.error(
-                        "TTS provider stalled >%.0fs mid-stream for %r — aborting sentence",
-                        CHUNK_TIMEOUT_S, text
-                    )
+                chunk_received = False
+                # Retry loop with exponential backoff
+                for attempt in range(MAX_RETRIES):
+                    try:
+                        # Exponential backoff: 3s, 6s, 12s
+                        timeout = CHUNK_TIMEOUT_S * (2 ** attempt)
+                        logger.debug("TTS: Attempting chunk %d with %ds timeout", attempt + 1, int(timeout))
+                        audio_chunk = await asyncio.wait_for(
+                            byte_iter.__anext__(), timeout=timeout
+                        )
+                        await chunk_queue.put(audio_chunk)
+                        chunk_received = True
+                        logger.debug("TTS: Chunk received successfully on attempt %d", attempt + 1)
+                        break
+                    except StopAsyncIteration:
+                        logger.debug("TTS stream completed normally")
+                        return
+                    except asyncio.CancelledError:
+                        logger.info("TTS synthesis cancelled")
+                        raise
+                    except asyncio.TimeoutError:
+                        if attempt < MAX_RETRIES - 1:
+                            logger.warning(
+                                "TTS chunk timeout (attempt %d/%d) for %r — retrying with %ds timeout...",
+                                attempt + 1, MAX_RETRIES, text[:50], int(CHUNK_TIMEOUT_S * (2 ** (attempt + 1)))
+                            )
+                            continue
+                        else:
+                            logger.error(
+                                "TTS provider stalled after %d retries for %r — aborting",
+                                MAX_RETRIES, text[:50]
+                            )
+                            return
+
+                if not chunk_received:
+                    logger.error("TTS: No chunk received after %d retries for %r", MAX_RETRIES, text[:50])
                     break
 
-                await chunk_queue.put(audio_chunk)
 
     async def dispatch_sentences():
         nonlocal idx, done_producing
@@ -103,6 +132,8 @@ async def tts_pipeline(sentence_queue, websocket, turn_id, client, TTS_MODEL, se
                 cq = asyncio.Queue()
                 chunk_queues[idx] = cq
                 tasks[idx] = asyncio.create_task(synth(sentence, cq))
+                # Signal that new sentence is available
+                new_sentence_event.set()
                 logger.debug("Dispatched sentence idx=%d", idx)
                 idx += 1
 
@@ -122,7 +153,14 @@ async def tts_pipeline(sentence_queue, websocket, turn_id, client, TTS_MODEL, se
         # Loop until producer is done AND all sentences are sent
         while not (done_producing and next_to_send >= idx):
             if next_to_send not in chunk_queues:
-                await asyncio.sleep(0.005)  # 5ms polling pause
+                if done_producing:
+                    break
+                # Event-based waiting instead of polling
+                new_sentence_event.clear()
+                try:
+                    await asyncio.wait_for(new_sentence_event.wait(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    continue
                 continue
 
             cq = chunk_queues[next_to_send]

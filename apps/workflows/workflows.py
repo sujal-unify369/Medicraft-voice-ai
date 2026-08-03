@@ -35,7 +35,7 @@ FIRST_CHUNK_RE = re.compile(r"[.!?,]+[\s\n]|\n+")
 # for calling in today regarding your CPAP balance,..."). For the first
 # chunk only, we also cut on a word-count fallback so audio starts as soon
 # as there's enough text to sound natural, regardless of punctuation.
-FIRST_CHUNK_MIN_WORDS = 4
+FIRST_CHUNK_MIN_WORDS = 2
 
 
 # ── Full turn pipeline: STT → LLM → TTS ────────────────────────
@@ -70,6 +70,7 @@ async def process_turn(
 
     try:
         # --- Step 1: Speech-to-text ---
+        
         wav_bytes = pcm_to_wav_bytes(current_audio, sample_rate=16000)
         audio_file = ("live_audio.wav", io.BytesIO(wav_bytes))
 
@@ -118,7 +119,7 @@ async def process_turn(
 
         # --- Step 2: LLM response, streamed straight into TTS ---
         logger.info("Generating Response(TTT)")
-        llm_stream = await client.chat.completions.create(
+        llm_stream = await groq_client.chat.completions.create(
             model=TTT_MODEL,
             messages=[{"role": "system", "content": SYSTEM_PROMPT}, *history],
             stream=True,

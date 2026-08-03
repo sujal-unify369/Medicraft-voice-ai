@@ -64,7 +64,7 @@ Conversation to analyze:
 
 Output ONLY valid JSON, no other text, no markdown, no explanation. Use exactly this shape:
 
-{
+{{
   "agreed": "yes" | "no" | "pending",
   "agreed_proof": string | null,
   "date": "dd-mm-yyyy" | null,
@@ -72,14 +72,14 @@ Output ONLY valid JSON, no other text, no markdown, no explanation. Use exactly 
   "amount": number | null,
   "amount_proof": string | null,
   "installments": [
-    {
+    {{
       "date": "dd-mm-yyyy",
       "date_proof": string,
       "amount": number,
       "amount_proof": string
-    }
+    }}
   ] | null
-}
+}}
 
 Rules:
 - "agreed": "yes" only if the patient has clearly committed to paying (full or partial,
