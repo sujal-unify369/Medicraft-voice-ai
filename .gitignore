@@ -6,12 +6,10 @@ test3.py
 __pycache__/ 
 .ruff_cache 
 chatroom 
-uv.lock
 
 .venv 
 .python-version 
 README.md 
-pyproject.toml 
 cunk
 a.pdf 
 voice  
@@ -28,4 +26,6 @@ vadd.py
 test.html  
 vad_testing.py 
 streaming_tts.py 
-caller.py
+caller.py 
+practice/ 
+websocket.py

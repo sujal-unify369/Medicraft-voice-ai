@@ -1,9 +1,10 @@
-from .ai_clients import client, groq_client,voice_client,elevenlabs_client
+from .llm import LLM
+from .stt import STT 
+from .tts import TTS
 
 
 __all__ = [
-    "client",
-    "groq_client",
-    "voice_client",
-    "elevenlabs_client",
+    "STT", 
+    "LLM", 
+    "TTS"
 ]

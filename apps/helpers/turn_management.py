@@ -1,8 +1,8 @@
 import asyncio
 import json
 import logging
-from apps.helpers import safe_send_text 
 from apps.workflows import process_turn
+from apps.helpers.websocket import safe_send_text
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +24,6 @@ class TurnManager:
 
         self.current_task = None
         self.current_turn_id = 0
-
 
     async def locked_send_text(self,payload: str):
         async with self.send_lock:

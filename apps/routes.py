@@ -15,21 +15,37 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import HTMLResponse
 
 from apps.config import WS_AUTH_TOKEN
-from apps.helpers import resample_48k_to_16k,VADSession,TurnManager
+from apps.helpers import VADSession 
+from apps.helpers.stt_helper import resample_48k_to_16k
+from apps.helpers import TurnManager
 
 logger = logging.getLogger("voice_pipeline")
 router = APIRouter(tags=["Voice AI"])
 
 
+from pathlib import Path
+
+from pathlib import Path
+from fastapi.responses import HTMLResponse
+
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
+
 @router.get("/", response_class=HTMLResponse)
 async def get_index():
-    filepath = os.path.join(os.path.dirname(__file__), "..", "frontend", "only_audio.html")
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            return HTMLResponse(content=f.read())
-    except FileNotFoundError:
-        return HTMLResponse(content="<h3>only_audio.html not found</h3>", status_code=404)
+    filepath = BASE_DIR / "Medicraft-voice-ai" / "apps" / "frontend" / "only_audio.html"
 
+    print("Looking for:", filepath)
+    print("Exists:", filepath.exists())
+
+    if not filepath.exists():
+        return HTMLResponse(
+            content=f"File not found: {filepath}",
+            status_code=404
+        )
+
+    return HTMLResponse(
+        content=filepath.read_text(encoding="utf-8")
+    )
 
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
@@ -62,66 +78,6 @@ async def websocket_endpoint(websocket: WebSocket):
     speech_started_at = None
     has_active_speech = False
     turn_state = {"active_turn_id": 0}
-
-    # async def locked_send_text(payload: str):
-    #     async with send_lock:
-    #         await safe_send_text(websocket, payload)
-
-       # Single shared mutable dict — the one source of truth for "which turn
-    # is currently allowed to send audio." Checked by every sender in
-    # tts_pipeline before it puts a single byte on the wire.
-
-    # async def cancel_current_turn(reason: str):
-    #     nonlocal current_task
-    #     if current_task is None or current_task.done():
-    #         return
-
-    #     task_to_cancel = current_task
-    #     current_task = None
-
-    #     # Mark stale FIRST, before anything else. From this microsecond on,
-    #     # every send_bytes/send_text call in the old tts_pipeline instance
-    #     # will see this and silently no-op, regardless of how long actual
-    #     # task cancellation takes to propagate.
-    #     turn_state["active_turn_id"] = -1
-
-    #     try:
-    #         await locked_send_text(json.dumps({"type": "interrupted", "turn_id": current_turn_id, "reason": reason}))
-    #         await locked_send_text(json.dumps({"type": "clear_audio"}))
-    #     except Exception:
-    #         logger.exception("Failed to notify client of barge-in for turn %s", current_turn_id)
-
-    #     task_to_cancel.cancel()
-    #     asyncio.create_task(_reap_cancelled_turn(task_to_cancel, current_turn_id))
-    #     logger.info("Signalled cancel for turn %s (%s) — teardown continues in background", current_turn_id, reason)
-
-    # async def _reap_cancelled_turn(task: asyncio.Task, turn_id: int):
-    #     try:
-    #         await asyncio.wait_for(task, timeout=5.0)
-    #     except asyncio.CancelledError:
-    #         pass
-    #     except asyncio.TimeoutError:
-    #         logger.error("Turn %s cleanup did not finish within 5s — abandoning it (possible stuck HTTP teardown)", turn_id)
-    #     except Exception:
-    #         logger.exception("Error while reaping cancelled turn %s", turn_id)
-
-    # def start_turn(current_audio: bytes):
-    #     nonlocal current_task, current_turn_id
-    #     current_turn_id += 1
-    #     turn_state["active_turn_id"] = current_turn_id   # this turn is now the only one allowed to send
-    #     current_task = asyncio.create_task(
-    #         process_turn(
-    #             websocket=websocket,
-    #             current_audio=current_audio,
-    #             turn_id=current_turn_id,
-    #             history=conversation_history,
-    #             cache=cache,
-    #             send_lock=send_lock,
-    #             turn_state=turn_state,   # <-- pass it down
-    #         )
-    #     )
-
-
 
     #-----------------------------------------
     # making object of turn session here

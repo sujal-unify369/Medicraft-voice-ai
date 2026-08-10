@@ -1,9 +1,12 @@
+"""Audio conversion utilities for STT processing."""
 import io
 import wave
 import numpy as np
 from scipy.signal import resample_poly
 
+
 def pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1, sample_width: int = 2) -> bytes:
+    """Convert raw PCM bytes to WAV format."""
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(channels)
@@ -12,7 +15,6 @@ def pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000, channels: int =
         wf.writeframes(pcm_bytes)
     buf.seek(0)
     return buf.read()
-
 
 
 def resample_48k_to_16k(pcm_bytes: bytes) -> bytes:
