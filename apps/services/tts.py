@@ -80,7 +80,7 @@ class TTS:
             ) as response:
                 logger.debug("Streaming voice started")
                 byte_iter = response.iter_bytes(chunk_size=4096)  # Increased from 1024
-                CHUNK_TIMEOUT_S = 3.0  # Base timeout
+                CHUNK_TIMEOUT_S = 6.0  # Base timeout - increased for larger chunks
                 MAX_RETRIES = 3
 
                 while True:
